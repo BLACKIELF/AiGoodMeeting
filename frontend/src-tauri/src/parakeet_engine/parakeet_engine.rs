@@ -13,16 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 /// Quantization type for Parakeet models
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Default)]
 pub enum QuantizationType {
     FP32,   // Full precision
+    #[default]
     Int8,   // 8-bit integer quantization (faster)
 }
 
-impl Default for QuantizationType {
-    fn default() -> Self {
-        QuantizationType::Int8 // Default to int8 for best performance
-    }
-}
 
 /// Model status for Parakeet models
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +121,7 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::Int8,
         speed: "Ultra Fast (v3)",
         description: "Real time on M4 Max, latest version with int8 quantization",
-        source_base_url: "https://meetily.towardsgeneralintelligence.com/models/parakeet-tdt-0.6b-v3-onnx",
+        source_base_url: "https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v3-onnx-bucket/resolve",
         artifacts: PARAKEET_V3_ARTIFACTS,
     },
     ModelSpec {
@@ -133,7 +130,7 @@ const PARAKEET_MODEL_SPECS: &[ModelSpec] = &[
         quantization: QuantizationType::Int8,
         speed: "Fast (v2)",
         description: "Previous version with int8 quantization, good balance of speed and accuracy",
-        source_base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85",
+        source_base_url: "https://huggingface.co/buckets/zackriya/parakeet-tdt-0.6b-v2-onnx-bucket/resolve",
         artifacts: PARAKEET_V2_ARTIFACTS,
     },
 ];
@@ -289,7 +286,7 @@ impl ParakeetEngine {
             } else {
                 // Production mode
                 dirs::data_dir()
-                    .or_else(|| dirs::home_dir())
+                    .or_else(dirs::home_dir)
                     .ok_or_else(|| anyhow!("Could not find system data directory"))?
                     .join("Meetily")
                     .join("models")
@@ -297,7 +294,7 @@ impl ParakeetEngine {
             }
         };
 
-        log::info!("ParakeetEngine using models directory: {}", models_dir.display());
+        log::debug!("ParakeetEngine using models directory: {}", models_dir.display());
 
         // Create directory if it doesn't exist
         if !models_dir.exists() {
@@ -546,19 +543,11 @@ impl ParakeetEngine {
             .as_mut()
             .ok_or_else(|| anyhow!("No Parakeet model loaded. Please load a model first."))?;
 
-        let duration_seconds = audio_data.len() as f64 / 16000.0; // Assuming 16kHz
-        log::debug!(
-            "Parakeet transcribing {} samples ({:.1}s duration)",
-            audio_data.len(),
-            duration_seconds
-        );
 
-        // Transcribe using Parakeet model
         let result = model
             .transcribe_samples(audio_data)
             .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))?;
 
-        log::debug!("Parakeet transcription result: '{}'", result.text);
 
         Ok(result.text)
     }
@@ -863,6 +852,7 @@ impl ParakeetEngine {
             .map_err(|error| anyhow!("Failed to create model directory: {}", error))?;
 
         let client = reqwest::Client::builder()
+            .user_agent(concat!("Meetily/", env!("CARGO_PKG_VERSION")))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(1)
             .timeout(Duration::from_secs(3600))
@@ -1306,6 +1296,13 @@ mod tests {
             for expected in expected_responses {
                 let (mut socket, _) = listener.accept().await.expect("accept test request");
                 let request = read_request(&mut socket).await;
+                assert!(
+                    request.to_ascii_lowercase().contains(&format!(
+                        "user-agent: meetily/{}",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+                    "download request is missing the Meetily user agent: {request}"
+                );
                 assert!(
                     request.starts_with(&format!("GET /{} HTTP/", expected.filename)),
                     "unexpected request path: {request}"

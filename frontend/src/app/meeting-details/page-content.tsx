@@ -248,7 +248,7 @@ export default function PageContent({
           {totalCount ?? meetingData.transcripts.length} 段转写
         </span>
       </header>
-      <div className="shrink-0 px-3 pb-2 pt-2 md:px-5">
+      <div className="max-h-[32dvh] shrink-0 overflow-y-auto px-3 pb-2 pt-2 md:px-5">
         <QuickHandoffStrip
           mode="action"
           compact

@@ -222,9 +222,10 @@ pub enum LLMProvider {
     CustomOpenAI,
 }
 
-impl LLMProvider {
+impl std::str::FromStr for LLMProvider {
+    type Err = String;
     /// Parse provider from string (case-insensitive)
-    pub fn from_str(s: &str) -> Result<Self, String> {
+    fn from_str(s: &str) -> Result<Self, String> {
         match s.to_lowercase().as_str() {
             "openai" => Ok(Self::OpenAI),
             "claude" => Ok(Self::Claude),
@@ -256,6 +257,7 @@ impl LLMProvider {
 /// * `cancellation_token` - Optional token to cancel the request
 ///
 /// The generated visible content and whether private reasoning was removed.
+#[expect(clippy::too_many_arguments, reason = "preserve the provider adapter API")]
 pub(crate) async fn generate_summary(
     client: &Client,
     provider: &LLMProvider,
@@ -509,6 +511,19 @@ pub(crate) async fn generate_summary(
 
         info!("🐞 LLM Response received from {}", provider_name(provider));
         chat_response.completion()
+    }
+}
+
+/// Helper function to get provider name for logging
+fn provider_name(provider: &LLMProvider) -> &str {
+    match provider {
+        LLMProvider::OpenAI => "OpenAI",
+        LLMProvider::Claude => "Claude",
+        LLMProvider::Groq => "Groq",
+        LLMProvider::Ollama => "Ollama",
+        LLMProvider::BuiltInAI => "Built-in AI",
+        LLMProvider::OpenRouter => "OpenRouter",
+        LLMProvider::CustomOpenAI => "Custom OpenAI",
     }
 }
 
@@ -909,19 +924,6 @@ mod tests {
                 reasoning_stripped: true,
             })
         );
-    }
-}
-
-/// Helper function to get provider name for logging
-fn provider_name(provider: &LLMProvider) -> &str {
-    match provider {
-        LLMProvider::OpenAI => "OpenAI",
-        LLMProvider::Claude => "Claude",
-        LLMProvider::Groq => "Groq",
-        LLMProvider::Ollama => "Ollama",
-        LLMProvider::BuiltInAI => "Built-in AI",
-        LLMProvider::OpenRouter => "OpenRouter",
-        LLMProvider::CustomOpenAI => "Custom OpenAI",
     }
 }
 

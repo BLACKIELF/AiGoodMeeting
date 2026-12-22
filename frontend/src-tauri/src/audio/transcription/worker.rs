@@ -255,7 +255,7 @@ pub fn start_transcription_task<R: Runtime>(
                             let queued = chunks_queued_clone.load(Ordering::SeqCst);
 
                             // PERFORMANCE: Only log progress every 5th chunk to reduce I/O overhead
-                            if completed % 5 == 0 || should_log_this_chunk {
+                            if completed.is_multiple_of(5) || should_log_this_chunk {
                                 info!(
                                     "Worker {}: Progress {}/{} chunks ({:.1}%)",
                                     worker_id,
@@ -321,7 +321,7 @@ pub fn start_transcription_task<R: Runtime>(
                 chunk.chunk_id, queued
             );
 
-            if let Err(_) = work_sender.send(chunk) {
+            if work_sender.send(chunk).is_err() {
                 error!("❌ Failed to send chunk to workers - this should not happen!");
                 break;
             }

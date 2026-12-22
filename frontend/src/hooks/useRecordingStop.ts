@@ -101,10 +101,17 @@ export function useRecordingStop(
       try {
         unlistenFn = await listen<{
           message: string;
+          warnings?: string[];
           folder_path?: string;
           meeting_name?: string;
         }>('recording-stopped', (event) => {
           if (disposed) return;
+          if (event.payload.warnings?.length) {
+            toast.warning('录音已停止，请核对保存结果', {
+              description: event.payload.warnings.join(' '),
+              duration: Infinity,
+            });
+          }
           // Create promise that resolves when sessionStorage is set (prevents race condition)
           recordingStoppedDataRef.current = (async () => {
             const { folder_path, meeting_name } = event.payload;

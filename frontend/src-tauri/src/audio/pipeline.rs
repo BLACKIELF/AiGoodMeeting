@@ -64,7 +64,7 @@ impl AudioMixerRingBuffer {
         static mut SAMPLE_COUNTER: u64 = 0;
         unsafe {
             SAMPLE_COUNTER += 1;
-            if SAMPLE_COUNTER % 200 == 0 {
+            if SAMPLE_COUNTER.is_multiple_of(200) {
                 debug!("📊 Ring buffer status: mic={} samples, sys={} samples (max={})",
                        self.mic_buffer.len(), self.system_buffer.len(), self.max_buffer_size);
             }
@@ -211,7 +211,7 @@ pub struct AudioCapture {
     channels: u16,
     chunk_counter: Arc<std::sync::atomic::AtomicU64>,
     device_type: DeviceType,
-    recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    _recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
     needs_resampling: bool,  // Flag if resampling is required
     // CRITICAL FIX: Persistent resampler to preserve energy across chunks
     resampler: Arc<std::sync::Mutex<Option<SincFixedIn<f32>>>>,
@@ -383,7 +383,7 @@ impl AudioCapture {
             channels,
             chunk_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             device_type,
-            recording_sender,
+            _recording_sender: recording_sender,
             needs_resampling,
             resampler: Arc::new(std::sync::Mutex::new(resampler)),
             resampler_input_buffer: Arc::new(std::sync::Mutex::new(Vec::with_capacity(RESAMPLER_CHUNK_SIZE * 2))),
@@ -487,7 +487,7 @@ impl AudioCapture {
 
             // Log resampling only occasionally to avoid spam
             let chunk_id = self.chunk_counter.load(std::sync::atomic::Ordering::SeqCst);
-            if chunk_id % 100 == 0 && has_resampled_output {
+            if chunk_id.is_multiple_of(100) && has_resampled_output {
                 let after_len = mono_data.len();
                 let after_rms = if !mono_data.is_empty() {
                     (mono_data.iter().map(|&x| x * x).sum::<f32>() / mono_data.len() as f32).sqrt()
@@ -542,7 +542,7 @@ impl AudioCapture {
 
                         // CRITICAL MONITORING: Track buffer health
                         let chunk_id = self.chunk_counter.load(std::sync::atomic::Ordering::SeqCst);
-                        if chunk_id % 100 == 0 {
+                        if chunk_id.is_multiple_of(100) {
                             let buffered = suppressor.buffered_samples();
                             let length_delta = (before_len as i32 - after_len as i32).abs();
 
@@ -575,7 +575,7 @@ impl AudioCapture {
 
                     // Log normalization occasionally for debugging
                     let chunk_id = self.chunk_counter.load(std::sync::atomic::Ordering::SeqCst);
-                    if chunk_id % 200 == 0 && !mono_data.is_empty() {
+                    if chunk_id.is_multiple_of(200) && !mono_data.is_empty() {
                         let rms = (mono_data.iter().map(|&x| x * x).sum::<f32>() / mono_data.len() as f32).sqrt();
                         let peak = mono_data.iter().map(|&x| x.abs()).fold(0.0f32, f32::max);
                         debug!("🎤 After normalization chunk {}: RMS={:.4}, Peak={:.4}", chunk_id, rms, peak);
@@ -693,7 +693,7 @@ impl AudioCapture {
 pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
-    state: Arc<RecordingState>,
+    _state: Arc<RecordingState>,
     vad_processor: ContinuousVadProcessor,
     sample_rate: u32,
     chunk_id_counter: u64,
@@ -710,6 +710,7 @@ pub struct AudioPipeline {
 }
 
 impl AudioPipeline {
+    #[expect(clippy::too_many_arguments, reason = "keep the existing pipeline channel interface")]
     pub fn new(
         receiver: mpsc::UnboundedReceiver<AudioChunk>,
         transcription_sender: mpsc::UnboundedSender<AudioChunk>,
@@ -772,7 +773,7 @@ impl AudioPipeline {
         Ok(Self {
             receiver,
             transcription_sender,
-            state,
+            _state: state,
             vad_processor,
             sample_rate,
             chunk_id_counter: 0,
@@ -833,7 +834,7 @@ impl AudioPipeline {
                     // CRITICAL: Log summary only every 200 chunks OR every 60 seconds (99.5% reduction)
                     // This eliminates I/O overhead in the audio processing hot path
                     // Use performance-optimized debug macro that compiles to nothing in release builds
-                    if self.processed_chunks % 200 == 0 || self.last_summary_time.elapsed().as_secs() >= 60 {
+                    if self.processed_chunks.is_multiple_of(200) || self.last_summary_time.elapsed().as_secs() >= 60 {
                         perf_debug!("Pipeline processed {} chunks, current chunk: {} ({} samples)",
                                    self.processed_chunks, chunk.chunk_id, chunk.data.len());
                         self.last_summary_time = std::time::Instant::now();
@@ -980,6 +981,7 @@ impl AudioPipelineManager {
     }
 
     /// Start the audio pipeline with device information for adaptive buffering
+    #[expect(clippy::too_many_arguments, reason = "keep the existing pipeline channel interface")]
     pub fn start(
         &mut self,
         state: Arc<RecordingState>,

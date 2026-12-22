@@ -10,7 +10,7 @@ use chrono::{FixedOffset, Utc};
 use log::{info, warn};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -28,6 +28,25 @@ const MAX_STORED_LOG_LINES: usize = 80;
 
 static ACTIVE_RUNS: Lazy<Mutex<HashMap<String, CancellationToken>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+// A single run can have several collaborator processes, but only one delivery.
+static DELIVERIES: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+struct DeliveryGuard(String);
+impl DeliveryGuard {
+    fn begin(id: &str) -> Result<Self, String> {
+        if !DELIVERIES.lock().map_err(|_| "无法检查任务状态。")?.insert(id.to_owned()) {
+            return Err("任务正在执行或发送，请勿重复提交。".into());
+        }
+        Ok(Self(id.to_owned()))
+    }
+}
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = DELIVERIES.lock() {
+            runs.remove(&self.0);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -131,10 +150,13 @@ pub struct ClarificationQuestion {
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
+    #[serde(alias = "suggested_options")]
     pub suggested_options: Vec<String>,
     #[serde(default)]
+    #[serde(alias = "default_option")]
     pub default_option: String,
     #[serde(default = "default_true")]
+    #[serde(alias = "allow_custom")]
     pub allow_custom: bool,
 }
 
@@ -143,14 +165,19 @@ pub struct ClarificationQuestion {
 pub struct PreflightResult {
     pub status: String,
     #[serde(default)]
+    #[serde(alias = "understood_goal")]
     pub understood_goal: String,
     #[serde(default)]
+    #[serde(alias = "corrected_terms")]
     pub corrected_terms: Vec<CorrectedTerm>,
     #[serde(default)]
+    #[serde(alias = "planned_deliverables")]
     pub planned_deliverables: Vec<String>,
     #[serde(default)]
+    #[serde(alias = "suggested_feishu_title")]
     pub suggested_feishu_title: String,
     #[serde(default)]
+    #[serde(alias = "missing_info_summary")]
     pub missing_info_summary: String,
     #[serde(default)]
     pub questions: Vec<ClarificationQuestion>,
@@ -162,14 +189,19 @@ pub struct ExecuteResult {
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
+    #[serde(alias = "feishu_title")]
     pub feishu_title: String,
     #[serde(default)]
+    #[serde(alias = "feishu_message_summary")]
     pub feishu_message_summary: String,
     #[serde(default)]
+    #[serde(alias = "deliverable_markdown_path")]
     pub deliverable_markdown_path: String,
     #[serde(default)]
+    #[serde(alias = "artifact_paths")]
     pub artifact_paths: Vec<String>,
     #[serde(default)]
+    #[serde(alias = "next_actions")]
     pub next_actions: Vec<String>,
 }
 
@@ -548,6 +580,11 @@ pub fn build_terminal_applescript(command: &str) -> Result<String, String> {
     if trimmed.contains('\n') || trimmed.contains('\r') {
         return Err("只支持单行安全安装或登录命令".to_string());
     }
+    let allowed = matches!(trimmed, "npm install -g @larksuite/cli" | "lark-cli auth login")
+        || AGENT_SPECS.iter().any(|spec| {
+            spec.install_command == Some(trimmed) || spec.login_command == Some(trimmed)
+        });
+    if !allowed { return Err("只支持内置的安装或登录命令。".into()); }
     let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
     Ok(format!(
         "tell application \"Terminal\"\n    activate\n    do script \"{}\"\nend tell",
@@ -627,14 +664,24 @@ fn run_dir_for<R: Runtime>(
 ) -> Result<PathBuf, String> {
     let safe_meeting = sanitize_relative_stem(meeting_id);
     let safe_run = sanitize_relative_stem(run_id);
-    Ok(agent_runs_root(app)?.join(safe_meeting).join(safe_run))
+    if run_id != safe_run || run_id.is_empty() || meeting_id.trim().is_empty() {
+        return Err("任务编号无效。".into());
+    }
+    let root = agent_runs_root(app)?;
+    let meeting_dir = root.join(safe_meeting);
+    let dir = meeting_dir.join(safe_run);
+    if root.is_symlink() || meeting_dir.is_symlink() || dir.is_symlink() {
+        return Err("任务目录不能是符号链接。".into());
+    }
+    Ok(dir)
 }
 
 fn save_run_record(run: &AgentRunRecord) -> Result<(), String> {
     let path = PathBuf::from(&run.run_dir).join("run-state.json");
     let json = serde_json::to_string_pretty(run)
         .map_err(|e| format!("序列化任务状态失败：{}", e))?;
-    std::fs::write(&path, json).map_err(|e| format!("写入任务状态失败：{}", e))?;
+    crate::aigood_suite_bridge::atomic_write(&path, json.as_bytes())
+        .map_err(|e| format!("写入任务状态失败：{}", e))?;
     Ok(())
 }
 
@@ -647,8 +694,15 @@ fn load_run_record<R: Runtime>(
     let path = dir.join("run-state.json");
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("读取历史任务失败（{}）：{}", path.display(), e))?;
-    serde_json::from_str::<AgentRunRecord>(&raw)
-        .map_err(|e| format!("解析历史任务记录失败：{}", e))
+    let record = serde_json::from_str::<AgentRunRecord>(&raw)
+        .map_err(|e| format!("解析历史任务记录失败：{}", e))?;
+    if record.meeting_id != meeting_id || record.run_id != run_id
+        || Path::new(&record.run_dir) != dir
+        || Path::new(&record.context_path) != dir.join("meeting-context.md")
+        || path.is_symlink() || Path::new(&record.context_path).is_symlink() {
+        return Err("历史任务与当前会议或交接目录不匹配。".into());
+    }
+    Ok(record)
 }
 
 fn format_beijing_time(raw: &str) -> String {
@@ -664,7 +718,7 @@ fn format_beijing_time(raw: &str) -> String {
     raw.to_string()
 }
 
-fn format_mmss(secs: Option<f64>) -> String {
+pub(crate) fn format_mmss(secs: Option<f64>) -> String {
     let Some(s) = secs else {
         return String::new();
     };
@@ -679,27 +733,38 @@ fn format_mmss(secs: Option<f64>) -> String {
     }
 }
 
-fn extract_summary_markdown(raw_result: Option<&str>) -> String {
-    let Some(raw) = raw_result.map(str::trim).filter(|s| !s.is_empty()) else {
-        return String::new();
-    };
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        if let Some(md) = val.get("markdown").and_then(|v| v.as_str()) {
-            if !md.trim().is_empty() {
-                return md.trim().to_string();
+pub(crate) fn extract_summary_markdown(raw_result: Option<&str>) -> String {
+    fn visible(value: &serde_json::Value, parts: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) if !s.trim().is_empty() => parts.push(s.trim().to_owned()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| visible(v, parts)),
+            serde_json::Value::Object(block) => {
+                for key in ["text", "content", "children", "blocks"] {
+                    if let Some(v) = block.get(key) { visible(v, parts); }
+                }
             }
-        }
-        if let Some(md) = val
-            .get("english_cache")
-            .and_then(|e| e.get("markdown"))
-            .and_then(|v| v.as_str())
-        {
-            if !md.trim().is_empty() {
-                return md.trim().to_string();
-            }
+            _ => {}
         }
     }
-    raw.to_string()
+    let raw = raw_result.unwrap_or_default().trim();
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return if raw.starts_with(['{', '[']) { String::new() } else { raw.to_owned() };
+    };
+    crate::summary::plain_text::sanitize_summary_text(&mut value);
+    if let Some(markdown) = value.get("markdown").and_then(|s| s.as_str()) {
+        return markdown.trim().to_owned();
+    }
+    let mut parts = Vec::new();
+    if let Some(blocks) = value.get("summary_json") {
+        visible(blocks, &mut parts);
+    } else if let Some(object) = value.as_object() {
+        for section in object.values().filter(|s| s.get("blocks").is_some()) {
+            visible(section, &mut parts);
+        }
+    } else {
+        visible(&value, &mut parts);
+    }
+    parts.join("\n")
 }
 
 async fn build_meeting_context_markdown<R: Runtime>(
@@ -725,9 +790,7 @@ async fn build_meeting_context_markdown<R: Runtime>(
         .unwrap_or_else(|| "无".to_string());
 
     let summary_proc = SummaryProcessesRepository::get_summary_data(pool, meeting_id)
-        .await
-        .ok()
-        .flatten();
+        .await.map_err(|_| "读取会议纪要失败，请稍后再试。")?;
     let summary_md = extract_summary_markdown(
         summary_proc
             .as_ref()
@@ -736,14 +799,12 @@ async fn build_meeting_context_markdown<R: Runtime>(
 
     let speaker_transcript =
         diarization::get_speaker_transcript(app.clone(), state, meeting_id.to_string())
-            .await
-            .ok()
-            .flatten();
+            .await?;
 
     let mut transcript_lines: Vec<String> = Vec::new();
     let transcript_source: &str;
 
-    if let Some(st) = speaker_transcript.filter(|s| !s.segments.is_empty()) {
+    if let Some(st) = speaker_transcript.as_ref().filter(|s| !s.segments.is_empty()) {
         for seg in &st.segments {
             let text = seg.text.trim();
             if text.is_empty() {
@@ -760,6 +821,12 @@ async fn build_meeting_context_markdown<R: Runtime>(
         }
         transcript_source = "说话人分人稿（diarization）";
     } else {
+        transcript_source = "原始转写（SQLite transcripts）";
+    }
+    if !meeting.transcripts.is_empty() {
+        if !transcript_lines.is_empty() {
+            transcript_lines.push("\n## 未校对的原始转写\n".into());
+        }
         for (idx, seg) in meeting.transcripts.iter().enumerate() {
             let text = seg.text.trim();
             if text.is_empty() {
@@ -773,11 +840,10 @@ async fn build_meeting_context_markdown<R: Runtime>(
             };
             transcript_lines.push(format!("[{}] {}", tag, text));
         }
-        transcript_source = "原始转写（SQLite transcripts）";
     }
 
-    if transcript_lines.is_empty() && summary_md.is_empty() {
-        return Err("这场会议既没有转写内容也没有纪要，无法交给 Agent 处理。".to_string());
+    if transcript_lines.is_empty() {
+        return Err("请等待完整转写保存后再交给 Agent 处理。".to_string());
     }
 
     let mut parts = vec![
@@ -881,6 +947,7 @@ fn build_preflight_prompt(
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "keep the two-phase handoff prompt inputs explicit")]
 fn build_execute_prompt(
     context_path: &Path,
     preflight_path: &Path,
@@ -1272,19 +1339,26 @@ pub fn parse_preflight_json(
     for text in &candidates {
         if let Some(val) = extract_json_object_from_text(text) {
             if let Ok(mut parsed) = serde_json::from_value::<PreflightResult>(val) {
-                parsed.status = if parsed.status.trim().eq_ignore_ascii_case("needs_clarification")
-                    && !parsed.questions.is_empty()
-                {
-                    "needs_clarification".to_string()
-                } else {
-                    "ready".to_string()
+                parsed.status = parsed.status.trim().to_ascii_lowercase();
+                let valid = match parsed.status.as_str() {
+                    "ready" => parsed.questions.is_empty() && parsed.missing_info_summary.trim().is_empty(),
+                    "needs_clarification" => (1..=4).contains(&parsed.questions.len())
+                        && parsed.questions.iter().all(|q| !q.question.trim().is_empty()),
+                    _ => false,
                 };
+                if !valid {
+                    return Err("预检结果不完整或状态与追问不符，已暂停执行，请重新预检。".into());
+                }
+                let mut ids = std::collections::HashSet::new();
                 if parsed.suggested_feishu_title.trim().is_empty() {
                     parsed.suggested_feishu_title = fallback_title.to_string();
                 }
                 for (idx, q) in parsed.questions.iter_mut().enumerate() {
                     if q.id.trim().is_empty() {
                         q.id = format!("q{}", idx + 1);
+                    }
+                    if !ids.insert(q.id.trim().to_owned()) {
+                        return Err("预检问题编号重复，请重新预检。".into());
                     }
                     if q.default_option.trim().is_empty() {
                         if let Some(first) = q.suggested_options.first() {
@@ -1300,13 +1374,46 @@ pub fn parse_preflight_json(
     Err("Agent 未返回可解析的预检 JSON，请查看运行日志或切换其他已安装 Agent 重试。".to_string())
 }
 
+fn read_deliverable(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let invalid = "交付文档为空或路径无效，已停止发送。";
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{openat, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::aigood_suite_bridge::open_dir(path.parent().ok_or(invalid)?, false)
+            .map_err(|_| invalid)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = std::fs::File::from(openat(&dir, path.file_name().ok_or(invalid)?, flags,
+            Mode::empty()).map_err(|_| invalid)?);
+        let metadata = file.metadata().map_err(|_| invalid)?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(invalid.into());
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        if path.is_symlink() || !path.is_file() {
+            return Err(invalid.into());
+        }
+        std::fs::File::open(path).map_err(|_| invalid)?
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|_| invalid)?;
+    if text.trim().is_empty() {
+        return Err(invalid.into());
+    }
+    Ok(text)
+}
+
 pub fn parse_execute_json(
     result_file: &Path,
     last_message_file: Option<&Path>,
     stdout: &str,
     deliverable_path: &Path,
     fallback_title: &str,
-) -> Result<ExecuteResult, String> {
+) -> Result<(ExecuteResult, String), String> {
     let candidates: Vec<String> = [
         std::fs::read_to_string(result_file).ok(),
         last_message_file.and_then(|p| std::fs::read_to_string(p).ok()),
@@ -1320,49 +1427,19 @@ pub fn parse_execute_json(
     for text in &candidates {
         if let Some(val) = extract_json_object_from_text(text) {
             if let Ok(parsed) = serde_json::from_value::<ExecuteResult>(val) {
+                if parsed.summary.trim().is_empty() && parsed.feishu_message_summary.trim().is_empty() {
+                    continue;
+                }
                 parsed_opt = Some(parsed);
                 break;
             }
         }
     }
 
-    let mut result = parsed_opt.unwrap_or_else(|| {
-        let fallback_text = last_message_file
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| stdout.trim().to_string());
-        ExecuteResult {
-            summary: fallback_text.chars().take(600).collect(),
-            feishu_title: fallback_title.to_string(),
-            feishu_message_summary: fallback_text.chars().take(500).collect(),
-            deliverable_markdown_path: deliverable_path.to_string_lossy().to_string(),
-            artifact_paths: vec![deliverable_path.to_string_lossy().to_string()],
-            next_actions: vec![],
-        }
-    });
-
-    // Guarantee deliverable markdown exists on disk
-    let resolved_deliverable = if !result.deliverable_markdown_path.trim().is_empty()
-        && Path::new(&result.deliverable_markdown_path).is_file()
-    {
-        PathBuf::from(&result.deliverable_markdown_path)
-    } else if deliverable_path.is_file() {
-        deliverable_path.to_path_buf()
-    } else {
-        let fallback_body = last_message_file
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| stdout.trim().to_string());
-        if fallback_body.trim().is_empty() {
-            return Err("Agent 执行结束但未产出有效文档内容，请查看日志重试。".to_string());
-        }
-        let md = format!("# {}\n\n{}\n", fallback_title, fallback_body);
-        std::fs::write(deliverable_path, md.as_bytes())
-            .map_err(|e| format!("写入兜底成果文档失败：{}", e))?;
-        deliverable_path.to_path_buf()
-    };
-
-    let deliv_str = resolved_deliverable.to_string_lossy().to_string();
+    // Never send a CLI log, a JSON envelope or an agent-selected unrelated file to Feishu.
+    let mut result = parsed_opt.ok_or("未收到执行回执，请检查任务日志。")?;
+    let content = read_deliverable(deliverable_path)?;
+    let deliv_str = deliverable_path.to_string_lossy().to_string();
     result.deliverable_markdown_path = deliv_str.clone();
     if !result.artifact_paths.contains(&deliv_str) {
         result.artifact_paths.insert(0, deliv_str);
@@ -1376,7 +1453,7 @@ pub fn parse_execute_json(
     if result.feishu_message_summary.trim().is_empty() {
         result.feishu_message_summary = result.summary.clone();
     }
-    Ok(result)
+    Ok((result, content))
 }
 
 fn emit_progress<R: Runtime>(
@@ -1479,6 +1556,7 @@ async fn run_agent_process<R: Runtime>(
     let mut cancelled = false;
     let mut timed_out = false;
     let mut exit_status = None;
+    let mut reading = true;
 
     loop {
         tokio::select! {
@@ -1492,7 +1570,11 @@ async fn run_agent_process<R: Runtime>(
                 let _ = child.kill().await;
                 break;
             }
-            maybe_line = rx.recv() => {
+            status = child.wait() => {
+                exit_status = status.ok();
+                break;
+            }
+            maybe_line = rx.recv(), if reading => {
                 if let Some((is_err, line)) = maybe_line {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
@@ -1508,8 +1590,7 @@ async fn run_agent_process<R: Runtime>(
                         emit_progress(app, run_id, meeting_id, stage, trimmed, Some(entry));
                     }
                 } else {
-                    exit_status = child.wait().await.ok();
-                    break;
+                    reading = false;
                 }
             }
         }
@@ -1520,16 +1601,15 @@ async fn run_agent_process<R: Runtime>(
     }
     clear_cancel_token(run_id);
 
-    let stdout = if let Some(t) = stdout_task {
-        t.await.unwrap_or_default()
-    } else {
-        String::new()
+    // A subprocess can leave inherited pipe handles open. Bound the drain after exit.
+    let drain = async |task: Option<tokio::task::JoinHandle<String>>| {
+        let Some(mut task) = task else { return String::new() };
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+            Ok(value) => value.unwrap_or_default(),
+            Err(_) => { task.abort(); String::new() }
+        }
     };
-    let stderr = if let Some(t) = stderr_task {
-        t.await.unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let (stdout, stderr) = tokio::join!(drain(stdout_task), drain(stderr_task));
 
     if cancelled {
         return Err("已取消本次 Agent 任务".to_string());
@@ -1638,9 +1718,10 @@ pub async fn agent_cancel_run(run_id: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub async fn agent_open_run_folder(run_dir: String) -> Result<(), String> {
-    let path = PathBuf::from(run_dir.trim());
-    if !path.exists() {
+pub async fn agent_open_run_folder<R: Runtime>(app: AppHandle<R>, run_dir: String) -> Result<(), String> {
+    let path = PathBuf::from(run_dir.trim()).canonicalize().map_err(|_| "任务目录不存在。")?;
+    let root = agent_runs_root(&app)?.canonicalize().map_err(|_| "无法定位任务目录。")?;
+    if !path.starts_with(&root) || !path.is_dir() {
         return Err(format!("产物目录不存在：{}", path.display()));
     }
     #[cfg(target_os = "macos")]
@@ -1677,7 +1758,7 @@ pub async fn agent_prepare_manual_handoff<R: Runtime>(
     let spec = find_agent_spec(&agent_id)
         .ok_or_else(|| format!("未知 Agent：{}", agent_id))?;
     let (meeting_title, context_md) = build_meeting_context_markdown(&app, &meeting_id).await?;
-    let run_id = format!("manual-{}", Utc::now().format("%Y%m%d-%H%M%S"));
+    let run_id = format!("manual-{}", uuid::Uuid::new_v4());
     let run_dir = run_dir_for(&app, &meeting_id, &run_id)?;
     std::fs::create_dir_all(&run_dir).map_err(|e| format!("创建交接目录失败：{}", e))?;
     let context_path = run_dir.join("meeting-context.md");
@@ -1948,7 +2029,18 @@ pub async fn agent_execute_run<R: Runtime>(
     request: ExecuteRunRequest,
 ) -> Result<AgentRunRecord, String> {
     let config = load_agent_config(&app);
+    let _delivery = DeliveryGuard::begin(&request.run_id)?;
     let mut record = load_run_record(&app, &request.meeting_id, &request.run_id)?;
+    if record.execute_result.is_some() {
+        return Err("任务已产出，请在历史任务中查看结果或重新发送。".into());
+    }
+    let preflight = record.preflight.as_ref().ok_or("请先完成预检。")?;
+    if !matches!(preflight.status.as_str(), "ready" | "needs_clarification")
+        || (preflight.status == "needs_clarification" && preflight.questions.is_empty())
+        || preflight.questions.iter().any(|q| !request.answers.iter()
+            .any(|answer| answer.question_id == q.id && !answer.answer.trim().is_empty())) {
+        return Err("请先回答预检中的关键问题。".into());
+    }
     let spec = find_agent_spec(&record.agent_id)
         .ok_or_else(|| format!("不支持的 Agent：{}", record.agent_id))?;
 
@@ -2201,7 +2293,7 @@ pub async fn agent_execute_run<R: Runtime>(
         }
     };
 
-    let exec_result = match parse_execute_json(
+    let (exec_result, deliverable_md) = match parse_execute_json(
         &execute_result_path,
         plan.last_message_file.as_deref(),
         &stdout,
@@ -2218,8 +2310,6 @@ pub async fn agent_execute_run<R: Runtime>(
         }
     };
 
-    let deliverable_md = std::fs::read_to_string(&exec_result.deliverable_markdown_path)
-        .unwrap_or_default();
     let preview: String = deliverable_md.chars().take(1600).collect();
 
     record.execute_result = Some(exec_result.clone());
@@ -2291,13 +2381,17 @@ pub async fn agent_resend_feishu<R: Runtime>(
     chat_id: Option<String>,
     chat_name: Option<String>,
 ) -> Result<AgentRunRecord, String> {
+    let _delivery = DeliveryGuard::begin(&run_id)?;
     let mut record = load_run_record(&app, &meeting_id, &run_id)?;
     let exec_result = record
         .execute_result
         .clone()
         .ok_or_else(|| "该任务尚未完成产出，无法发送飞书。".to_string())?;
-    let deliverable_md = std::fs::read_to_string(&exec_result.deliverable_markdown_path)
-        .map_err(|e| format!("读取本地产出文档失败：{}", e))?;
+    let expected = Path::new(&record.run_dir).join("deliverable.md");
+    if Path::new(&exec_result.deliverable_markdown_path) != expected {
+        return Err("交付路径与当前任务不符，已停止发送。".into());
+    }
+    let deliverable_md = read_deliverable(&expected)?;
 
     record.feishu_delivery_mode = delivery_mode.clone();
     if let Some(cid) = chat_id {
@@ -2449,7 +2543,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_preflight_normalizing_empty_questions_to_ready() {
+    fn delivery_requires_a_real_document_and_a_structured_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = tmp.path().join("result.json");
+        let doc = tmp.path().join("deliverable.md");
+        let parse = || parse_execute_json(&result, None, "log", &doc, "会议");
+        std::fs::write(&result, "{}").unwrap();
+        std::fs::write(&doc, "实际内容").unwrap();
+        assert!(parse().is_err());
+        std::fs::write(&result, r#"{"summary":"完成","deliverable_markdown_path":"../other"}"#).unwrap();
+        let (receipt, text) = parse().unwrap();
+        assert_eq!(receipt.deliverable_markdown_path, doc.to_string_lossy());
+        assert_eq!(text, "实际内容");
+        std::fs::write(&doc, "  ").unwrap();
+        assert!(parse().is_err());
+        std::fs::remove_file(&doc).unwrap();
+        assert!(parse().is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&result, &doc).unwrap();
+            assert!(parse().is_err());
+        }
+    }
+
+    #[test]
+    fn double_delivery_is_blocked_until_the_previous_request_finishes() {
+        let guard = DeliveryGuard::begin("test-run").unwrap();
+        assert!(DeliveryGuard::begin("test-run").is_err());
+        drop(guard);
+        assert!(DeliveryGuard::begin("test-run").is_ok());
+    }
+
+    #[test]
+    fn preflight_rejects_ambiguous_or_missing_answers() {
         let dir = tempfile::tempdir().unwrap();
         let res_file = dir.path().join("preflight-result.json");
         std::fs::write(
@@ -2457,7 +2583,12 @@ mod tests {
             r#"{"status":"needs_clarification","understoodGoal":"做计划","questions":[]}"#,
         )
         .unwrap();
+        assert!(parse_preflight_json(&res_file, None, "", "默认标题").is_err());
+        std::fs::write(&res_file, r#"{"status":"unexpected"}"#).unwrap();
+        assert!(parse_preflight_json(&res_file, None, "", "默认标题").is_err());
+        std::fs::write(&res_file, r#"{"status":"ready","understood_goal":"做计划"}"#).unwrap();
         let parsed = parse_preflight_json(&res_file, None, "", "默认标题").unwrap();
+        assert_eq!(parsed.understood_goal, "做计划");
         assert_eq!(parsed.status, "ready");
         assert_eq!(parsed.suggested_feishu_title, "默认标题");
     }
@@ -2469,5 +2600,11 @@ mod tests {
         assert!(script.contains("do script \"npm install -g @larksuite/cli\""));
         assert!(build_terminal_applescript("echo 1\necho 2").is_err());
         assert!(build_terminal_applescript("   ").is_err());
+        assert!(build_terminal_applescript("codex login && echo 1").is_err());
+        for spec in AGENT_SPECS {
+            for cmd in [spec.install_command, spec.login_command].into_iter().flatten() {
+                assert!(build_terminal_applescript(cmd).is_ok());
+            }
+        }
     }
 }

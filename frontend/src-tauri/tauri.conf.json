@@ -1,7 +1,7 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "meetily",
-    "version": "3.0.0",
+    "version": "4.0.0",
     "identifier": "com.meetily.ai",
     "build": {
         "frontendDist": "../out",
@@ -15,6 +15,7 @@
                 "title": "meetily",
                 "width": 1100,
                 "height": 700,
+                "preventOverflow": true,
                 "resizable": true,
                 "fullscreen": false,
                 "theme": "Light",
@@ -26,15 +27,10 @@
             "csp": {
                 "default-src": "'self'",
                 "style-src": "'self' 'unsafe-inline'",
-                "img-src": "'self' asset: https://asset.localhost data:",
-                "connect-src": "'self' http://localhost:11434 http://localhost:5167 http://localhost:8178 https://api.ollama.ai"
+                "img-src": "'self' data: blob:",
+                "connect-src": "'self' ipc: http://ipc.localhost http://localhost:11434 http://localhost:5167 http://localhost:8178 https://api.ollama.ai"
             },
-            "assetProtocol": {
-                "enable": true,
-                "scope": [
-                    "$APPDATA/**"
-                ]
-            },
+            "assetProtocol": { "enable": false, "scope": [] },
             "capabilities": [
                 {
                     "identifier": "main",
@@ -43,15 +39,6 @@
                         "main"
                     ],
                     "permissions": [
-                        "fs:default",
-                        "fs:allow-read-file",
-                        "fs:read-all",
-                        "fs:write-all",
-                        "fs:allow-app-read",
-                        "fs:allow-app-write",
-                        "fs:allow-download-write",
-                        "fs:allow-download-read",
-                        "fs:scope-download",
                         "core:path:default",
                         "core:event:default",
                         "core:window:default",
@@ -65,15 +52,7 @@
                         "notification:default",
                         "notification:allow-is-permission-granted",
                         "updater:default",
-                        "process:default",
-                        {
-                            "identifier": "fs:scope",
-                            "allow": [
-                                {
-                                    "path": "$APPDATA/*"
-                                }
-                            ]
-                        }
+                        "process:default"
                     ]
                 }
             ]
@@ -104,6 +83,7 @@
         ],
         "macOS": {
             "entitlements": "entitlements.plist",
+            "minimumSystemVersion": "14.2",
             "signingIdentity": "-",
             "hardenedRuntime": true
         },

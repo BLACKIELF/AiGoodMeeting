@@ -17,6 +17,7 @@
 //! - `model`: ONNX model wrapper and inference logic
 //! - `commands`: Tauri command interface for frontend integration
 
+#[expect(clippy::module_inception, reason = "keep the upstream public module path")]
 pub mod parakeet_engine;
 pub mod model;
 pub mod commands;

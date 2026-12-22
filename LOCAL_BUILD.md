@@ -1,12 +1,12 @@
-# AiGoodMeeting 3.0.0 构建说明
+# AiGoodMeeting 4.0.0 构建说明
 
-基于官方 Community v0.4.1，提交 `a2cb62e827da7ef59f65064c97233efb2313878e`，保留上游 MIT 许可。当前验证平台：Apple M4 Pro、48 GiB、macOS 27.0。3.0.0 在 2.0.0 基础上新增完整「多 Agent 协同与小白一键飞书联动」体系：支持 9 个本地 Agent 自动检测与并行协同执行（Codex / Antigravity / DSH / Claude Code / WorkBuddy / Kimi / Gemini / Hermes / OpenCode）、一级面板全阶段预设（录音前 / 录音中 / 转写中）、面向纯小白的一键打开终端安装与浏览器扫码引导、两阶段预检追问/直通执行，以及执行后自动创建飞书云文档并推送至指定飞书群或本人私聊（内置 `--as bot` 权限兜底）。
+本版从 3.0.0 的定制分支升级。上游基线为 Meetily Community v0.4.1，已核查到 v0.5.1，保留 MIT 许可。详见[采用范围与验证](docs/upstream-adoption-review-v4.md)。
 
 ## 功能与数据
 
 录音结束或导入音频后，会议页点击“自动分人”。支持改姓名、合并、逐段纠正和取消；姓名变化会提示重新生成纪要。纪要输入包含当前校对后的姓名和发言。分人结果保存在应用数据目录 `diarization/<meeting-id>.json`，原始转写不被覆盖。Agent 联动的每次预检、问答与交付产物独立保存在应用数据目录 `agent-runs/<meeting-id>/<run-id>/`，与共享 Skill `aigoodmeeting-agent-handoff` 配套工作。
 
-本机构建标识为 `com.meetily.local-speakers`，与原版 `com.meetily.ai` 分开。复制旧数据时使用 SQLite 在线备份，不直接复制正在写入的数据库。录音按会议原有目录读取；不要删除仍被数据库引用的音频。
+Tauri 配置标识保留 `com.meetily.local-speakers` 以沿用原数据路径。macOS 的 Info.plist 按联动规范设置 `com.meetily.ai` 和 `aigoodmeeting` 协议。若装有同标识的官方应用，请按实际包路径核对。复制旧数据时使用 SQLite 在线备份，不直接复制正在写入的数据库。录音按会议原有目录读取；不要删除仍被数据库引用的音频。
 
 ## 本机数据与运行环境
 
@@ -24,18 +24,48 @@
 
 ## 从源码构建
 
-先检查已有依赖并复用。本次使用 Node、pnpm 9.15.9、Rust 1.99.1、CMake 4.4.4、Ninja 1.13.2 和 Xcode 工具链。锁文件仍使用上游格式，不用 pnpm 11 自动改写。
+在 Apple Silicon 上使用 Node 24.23.0、pnpm 9.15.9、Bun 1.5.0、Rust 1.99.1、CMake 4.5.1、Ninja 1.13.2、Xcode 27.1。该项目的 overrides 和锁文件沿用 pnpm 9 格式。可在下列命令中用 `npx --yes --package=pnpm@9.15.9 pnpm` 调用指定版本。
 
-在 `frontend` 目录执行：
+先把来源可信、已核验的 arm64 FFmpeg 放在 `frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin`，赋予执行权限。本次复用 3.0 的 FFmpeg，从源码重建 Metal 版 llama-helper。两个程序均不纳入 Git。在仓库根目录执行以下命令。
 
 ```sh
-npx --yes --package=pnpm@9.15.9 pnpm install --frozen-lockfile
-CMAKE_POLICY_VERSION_MINIMUM=3.5 node_modules/.bin/tauri build --config src-tauri/tauri.local.conf.json --bundles app
+export RUSTUP_TOOLCHAIN=1.99.1
+export CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE CMAKE_POLICY_VERSION_MINIMUM=3.5
+export MACOSX_DEPLOYMENT_TARGET=14.2 CMAKE_OSX_DEPLOYMENT_TARGET=14.2
+export NEXT_TELEMETRY_DISABLED=1
+export RUSTFLAGS="-C link-arg=-mmacosx-version-min=14.2 --remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src/AiGoodMeeting"
+export CFLAGS="-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$PWD=/src/AiGoodMeeting"
+export CXXFLAGS="$CFLAGS"
+export AIGOOD_SUITE_DIR="$(mktemp -d)/AiGoodSuite"
+cargo build --locked --release -p llama-helper --features metal
+cp target/release/llama-helper frontend/src-tauri/binaries/llama-helper-aarch64-apple-darwin
+cd frontend
+pnpm install --frozen-lockfile
+pnpm exec tsc --noEmit
+bun test
+pnpm build
+pnpm tauri build --config src-tauri/tauri.local.conf.json --bundles app
+cd ..
 ```
 
-本次复用官方 v0.4.1 arm64 应用的 `ffmpeg` 与 `llama-helper`，放入 `frontend/src-tauri/binaries/`，文件名分别为 `ffmpeg-aarch64-apple-darwin` 和 `llama-helper-aarch64-apple-darwin`。这两个受忽略的构建辅助文件在完整源码归档中单独包含，Git 仓库不含二进制。
+发行构建中的路径映射可避免编译器把本机用户目录嵌入诊断信息。测试时另开终端，保留 Rust 1.99.1、CMake 兼容参数和 macOS 部署目标，用独立临时主目录测试。不要让测试连接正在使用的会议数据目录。
 
-构建输出为项目根 `target/release/bundle/macos/AiGoodMeeting.app`。安装时先比较已有版本、保留原版，再复制新构建；用 `codesign --verify --deep --strict` 校验。配置关闭了本定制版的官方更新地址，避免被官方版本覆盖。
+```sh
+(
+  export RUSTUP_TOOLCHAIN=1.99.1 CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE CMAKE_POLICY_VERSION_MINIMUM=3.5
+  export MACOSX_DEPLOYMENT_TARGET=14.2 CMAKE_OSX_DEPLOYMENT_TARGET=14.2
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  export HOME="$(mktemp -d)"
+  export AIGOOD_SUITE_DIR="$HOME/AiGoodSuite"
+  cargo check --workspace --locked &&
+  cargo test --workspace --locked &&
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+)
+```
+
+另外三项测试需将 `TEST_AUDIO_PATH` 指向测试语音，在同一隔离环境运行 `cargo test --workspace --locked -- --ignored`。Core Audio 需要系统输出正在播放测试音频，检测器会运行约 30 秒。
+
+构建结果位于 `target/release/bundle/macos/AiGoodMeeting.app`。用 `codesign --verify --deep --strict` 校验签名，以 `ditto -c -k --sequesterRsrc --keepParent` 封装 ZIP，用 `hdiutil create -format UDZO` 制作 DMG。对解压和只读挂载后的应用再验签，并分别用 `shasum -a 256` 生成校验文件。当前采用本地临时签名，未公证。
 
 ## 运行时重建
 
@@ -45,7 +75,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 node_modules/.bin/tauri build --config src-taur
 
 ## 验证及边界
 
-分人部分的前端、Rust 后端与运行时检查均已通过；皮肤已完成七套切换、明暗及系统外观、持久化和原生标题栏检查。3.0.0 通过 166 项前端测试、TypeScript 类型检查、18 项 Rust 后端测试（含多 Agent 命令规划、终端一键安装脚本构造、飞书群列表与消息回退解析）与 Apple Silicon 构建。独立运行时在系统禁止联网后仍能处理三声音合成样本。两声音、三声音和 131 秒跨分块样本通过匿名分组验收；四人是模型容量，尚未验证四人自然会议或多小时准确率。重叠、相近音色、噪声和词语时间点不可靠时需人工校对。
+本次用隔离数据库及本地校对稿验证说话人、纪要与交接内容。早期版本已用合成样本测试两人、三人及 131 秒跨分块处理。四人是模型容量，尚未全面验证四人自然会议或多小时准确率。重叠、相近音色和噪声可能需要人工校对。
 
 本地 Qwen3 8B 能使用已命名发言生成负责人，但仍可能捏造日期或推断主持人；验收保留错误原始结果。日期、姓名、金额及待办要与录音核对。
 

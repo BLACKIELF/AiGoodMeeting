@@ -1,8 +1,10 @@
 'use client';
 
-import { version } from '../../package.json';
+import packageInfo from '../../package.json';
 import React from 'react';
 import { X, Info, Shield } from 'lucide-react';
+
+const { version } = packageInfo;
 
 interface AnalyticsDataModalProps {
   isOpen: boolean;

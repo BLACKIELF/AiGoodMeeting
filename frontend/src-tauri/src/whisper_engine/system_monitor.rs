@@ -208,6 +208,12 @@ impl SystemMonitor {
     }
 }
 
+impl Default for SystemMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceStatus {
     pub can_proceed: bool,

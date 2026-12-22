@@ -68,7 +68,7 @@ impl SummaryProcessesRepository {
         }
         let now = Utc::now();
         let update = sqlx::query("UPDATE summary_processes SET result = ?, updated_at = ? WHERE meeting_id = ?")
-            .bind(&result_json.unwrap())
+            .bind(result_json.unwrap())
             .bind(now)
             .bind(meeting_id)
             .execute(&mut *transaction)
@@ -189,6 +189,8 @@ impl SummaryProcessesRepository {
             transaction.rollback().await?;
             return Ok(false);
         }
+        sqlx::query("UPDATE meetings SET updated_at = ? WHERE id = ?")
+            .bind(now).bind(meeting_id).execute(&mut *transaction).await?;
         if let Some((expected_title, new_title)) = generated_title {
             MeetingsRepository::update_generated_meeting_name(
                 &mut transaction, meeting_id, expected_title, new_title,
@@ -441,6 +443,9 @@ mod tests {
     #[tokio::test]
     async fn terminal_compare_and_set_preserves_first_writer() {
         let pool = test_pool().await;
+        sqlx::raw_sql("CREATE TABLE meetings (id TEXT PRIMARY KEY, updated_at TEXT);
+            INSERT INTO meetings VALUES ('completed-first', NULL), ('cancelled-first', NULL);")
+            .execute(&pool).await.unwrap();
         let completed_start = Utc::now();
         seed_pending(&pool, "completed-first", completed_start, None, None).await;
         assert!(
@@ -472,6 +477,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(completed_status, "completed");
+        let touched: bool = sqlx::query_scalar(
+            "SELECT updated_at IS NOT NULL FROM meetings WHERE id = 'completed-first'"
+        ).fetch_one(&pool).await.unwrap();
+        assert!(touched);
 
         let cancelled_start = completed_start + chrono::Duration::nanoseconds(1);
         let previous = r#"{"markdown":"previous"}"#;

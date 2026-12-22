@@ -166,6 +166,7 @@ pub async fn import_and_initialize_database(
     info!("Legacy database imported and initialized successfully");
 
     // Emit event to notify frontend that database is ready
+    crate::aigood_suite_bridge::refresh(&app);
     app.emit("database-initialized", ())
         .map_err(|e| format!("Failed to emit database-initialized event: {}", e))?;
 
@@ -216,6 +217,7 @@ pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
     info!("Fresh database initialized successfully with default models");
 
     // Emit event to notify frontend that database is ready
+    crate::aigood_suite_bridge::refresh(&app);
     app.emit("database-initialized", ())
         .map_err(|e| format!("Failed to emit database-initialized event: {}", e))?;
 

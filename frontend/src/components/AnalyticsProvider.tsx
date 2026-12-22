@@ -1,9 +1,11 @@
 'use client';
 
-import { version } from '../../package.json';
+import packageInfo from '../../package.json';
 import React, { useEffect, ReactNode, useRef, useState, createContext } from 'react';
 import Analytics from '@/lib/analytics';
 import { load } from '@tauri-apps/plugin-store';
+
+const { version } = packageInfo;
 
 const ANALYTICS_DEFAULT_OFF_MIGRATION_KEY = 'analyticsDefaultOffMigrationV1';
 

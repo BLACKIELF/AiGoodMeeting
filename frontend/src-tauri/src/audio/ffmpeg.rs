@@ -29,6 +29,9 @@ fn find_ffmpeg_path_internal() -> Option<PathBuf> {
     // ============================================================
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_folder) = exe_path.parent() {
+            // Cargo test binaries reside in deps/ beside the staged sidecars.
+            #[cfg(test)]
+            let exe_folder = if exe_folder.ends_with("deps") { exe_folder.parent().unwrap_or(exe_folder) } else { exe_folder };
             let bundled = exe_folder.join(EXECUTABLE_NAME);
             if bundled.exists() && bundled.is_file() {
                 debug!("Found bundled ffmpeg: {:?}", bundled);

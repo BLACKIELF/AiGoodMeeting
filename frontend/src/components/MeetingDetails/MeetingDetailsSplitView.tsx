@@ -37,7 +37,7 @@ export function MeetingDetailsSplitView({
           icon: FileText,
           meta: transcriptMeta,
           content: (
-            <div className="flex h-full min-h-[280px] w-full flex-1 flex-col overflow-hidden">
+            <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden">
               {transcript}
             </div>
           ),
@@ -49,7 +49,7 @@ export function MeetingDetailsSplitView({
           icon: Sparkles,
           meta: summaryMeta,
           content: (
-            <div className="flex h-full min-h-[280px] w-full flex-1 flex-col overflow-hidden">
+            <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden">
               {summary}
             </div>
           ),

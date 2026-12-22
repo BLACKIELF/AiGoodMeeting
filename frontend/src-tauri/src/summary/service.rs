@@ -281,9 +281,7 @@ impl SummaryService {
             }
         };
 
-        let Some(folder_path) = meeting.folder_path.filter(|p| !p.trim().is_empty()) else {
-            return None;
-        };
+        let folder_path = meeting.folder_path.filter(|p| !p.trim().is_empty())?;
 
         match read_detected_summary_language_from_metadata(Path::new(&folder_path)) {
             Ok(language) => language,
@@ -328,6 +326,7 @@ impl SummaryService {
     /// * `model_name` - Specific model (e.g., "gpt-4", "llama3.2:latest")
     /// * `custom_prompt` - Optional user-provided context
     /// * `template_id` - Template identifier (e.g., "daily_standup", "standard_meeting")
+    #[expect(clippy::too_many_arguments, reason = "match the existing background job interface")]
     pub async fn process_transcript_background<R: tauri::Runtime>(
         _app: AppHandle<R>,
         pool: SqlitePool,
@@ -354,7 +353,7 @@ impl SummaryService {
         );
 
         // Parse provider
-        let provider = match LLMProvider::from_str(&model_provider) {
+        let provider = match model_provider.parse::<LLMProvider>() {
             Ok(p) => p,
             Err(e) => {
                 Self::fail_and_cleanup(&pool, &meeting_id, started_at, &e).await;
@@ -370,12 +369,12 @@ impl SummaryService {
             match SettingsRepository::get_api_key(&pool, &model_provider).await {
                 Ok(Some(key)) if !key.is_empty() => key,
                 Ok(None) | Ok(Some(_)) => {
-                    let err_msg = format!("API key not found for {}", &model_provider);
+                    let err_msg = format!("API key not found for {}", model_provider);
                     Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
                     return;
                 }
                 Err(e) => {
-                    let err_msg = format!("Failed to retrieve API key for {}: {}", &model_provider, e);
+                    let err_msg = format!("Failed to retrieve API key for {}: {}", model_provider, e);
                     Self::fail_and_cleanup(&pool, &meeting_id, started_at, &err_msg).await;
                     return;
                 }
@@ -612,7 +611,10 @@ impl SummaryService {
                 )
                 .await
                 {
-                    Ok(true) => info!("Summary saved successfully for meeting_id: {}", meeting_id),
+                    Ok(true) => {
+                        crate::aigood_suite_bridge::refresh(&_app);
+                        info!("Summary saved successfully for meeting_id: {}", meeting_id);
+                    }
                     Ok(false) => warn!("Skipped stale summary completion for meeting_id: {}", meeting_id),
                     Err(error) => error!(
                         "Failed to save completed process for {}: {}",
@@ -620,7 +622,7 @@ impl SummaryService {
                     ),
                 }
             }
-            Err(error) if cancellation_token.is_cancelled() => {
+            Err(_error) if cancellation_token.is_cancelled() => {
                 match SummaryProcessesRepository::update_process_cancelled(
                     &pool,
                     &meeting_id,

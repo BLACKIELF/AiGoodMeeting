@@ -880,7 +880,7 @@ pub fn parse_feishu_chat_list(stdout: &str) -> Result<Vec<FeishuChatItem>, Strin
         })
         .collect();
 
-    result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    result.sort_by_key(|a| a.name.to_lowercase());
     Ok(result)
 }
 
@@ -989,6 +989,7 @@ async fn resolve_feishu_self_open_id(
         .ok_or_else(|| "未能获取当前飞书个人账号的 openId，请先运行 lark-cli auth login。".to_string())
 }
 
+#[expect(clippy::too_many_arguments, reason = "retain the shared Agent delivery interface")]
 pub async fn deliver_agent_result_to_feishu<R: Runtime>(
     app: &AppHandle<R>,
     delivery_mode: &str,

@@ -10,6 +10,7 @@
         "title": "AiGoodMeeting",
         "width": 1240,
         "height": 820,
+        "preventOverflow": true,
         "resizable": true,
         "fullscreen": false,
         "theme": null,

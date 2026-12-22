@@ -148,12 +148,12 @@ fn log_macos_specific_info(_device: &AudioDevice, _config: &SupportedStreamConfi
 
             // Get device manufacturer
             if let Ok(manufacturer) = ca_device.manufacturer() {
-                info!("    Manufacturer:    {}", manufacturer.to_string());
+                info!("    Manufacturer:    {}", manufacturer);
             }
 
             // Get device UID
             if let Ok(uid) = ca_device.uid() {
-                info!("    Device UID:      {}", uid.to_string());
+                info!("    Device UID:      {}", uid);
             }
         }
     }
@@ -288,12 +288,11 @@ pub fn log_performance_summary(
 mod tests {
     use super::*;
     use crate::audio::devices::DeviceType;
-    use cpal::SampleFormat;
 
     #[test]
     fn test_diagnostics_dont_panic() {
         // Create mock device and config
-        let device = AudioDevice::new("Test Device".to_string(), DeviceType::Input);
+        let _device = AudioDevice::new("Test Device".to_string(), DeviceType::Input);
 
         // Create a mock config (this is simplified - real configs are more complex)
         // Just ensure the diagnostic functions don't panic

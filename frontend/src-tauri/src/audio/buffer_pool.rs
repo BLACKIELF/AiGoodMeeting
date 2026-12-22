@@ -86,19 +86,21 @@ impl PooledBuffer {
         }
     }
 
-    /// Get mutable access to the underlying buffer
-    pub fn as_mut(&mut self) -> &mut Vec<f32> {
-        self.buffer.as_mut().expect("Buffer should always be available")
-    }
-
-    /// Get immutable access to the underlying buffer
-    pub fn as_ref(&self) -> &Vec<f32> {
-        self.buffer.as_ref().expect("Buffer should always be available")
-    }
-
     /// Consume the wrapper and return the buffer (will not be returned to pool)
     pub fn into_inner(mut self) -> Vec<f32> {
         self.buffer.take().expect("Buffer should always be available")
+    }
+}
+
+impl AsMut<Vec<f32>> for PooledBuffer {
+    fn as_mut(&mut self) -> &mut Vec<f32> {
+        self.buffer.as_mut().expect("Buffer should always be available")
+    }
+}
+
+impl AsRef<Vec<f32>> for PooledBuffer {
+    fn as_ref(&self) -> &Vec<f32> {
+        self.buffer.as_ref().expect("Buffer should always be available")
     }
 }
 

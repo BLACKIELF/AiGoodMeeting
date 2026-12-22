@@ -457,8 +457,11 @@ async fn run_retranscription<R: Runtime>(
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
     }
 
+    sqlx::query("UPDATE meetings SET updated_at = ? WHERE id = ?")
+        .bind(chrono::Utc::now()).bind(&meeting_id).execute(&mut *tx).await?;
     tx.commit().await
         .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
+    crate::aigood_suite_bridge::refresh(&app);
 
     info!(
         "Updated {} transcripts for meeting {} in transaction",

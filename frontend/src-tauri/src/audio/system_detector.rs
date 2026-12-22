@@ -72,17 +72,9 @@ impl Drop for BackgroundTask {
 
 /// Detects system audio usage on macOS
 #[cfg(target_os = "macos")]
+#[derive(Default)]
 pub struct MacOSSystemAudioDetector {
     background: BackgroundTask,
-}
-
-#[cfg(target_os = "macos")]
-impl Default for MacOSSystemAudioDetector {
-    fn default() -> Self {
-        Self {
-            background: BackgroundTask::default(),
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -245,8 +237,8 @@ impl MacOSSystemAudioDetector {
                                             *device_guard = Some(new_device);
 
                                             if let Ok(mut state_guard) = state.lock() {
-                                                if state_guard.should_trigger(system_audio_active) {
-                                                    if system_audio_active {
+                                                if state_guard.should_trigger(system_audio_active)
+                                                    && system_audio_active {
                                                         let cb = data.0.clone();
                                                         std::thread::spawn(move || {
                                                             let apps = list_system_audio_using_apps();
@@ -257,7 +249,6 @@ impl MacOSSystemAudioDetector {
                                                             }
                                                         });
                                                     }
-                                                }
                                             }
                                         }
                                     }

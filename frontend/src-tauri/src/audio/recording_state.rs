@@ -91,6 +91,8 @@ pub struct RecordingStats {
     pub last_activity: Option<Instant>,
 }
 
+type ErrorCallback = Box<dyn Fn(&AudioError) + Send + Sync>;
+
 /// Unified state management for audio recording
 pub struct RecordingState {
     // Core recording state
@@ -111,7 +113,7 @@ pub struct RecordingState {
     error_count: AtomicU32,
     recoverable_error_count: AtomicU32,
     last_error: Mutex<Option<AudioError>>,
-    error_callback: Mutex<Option<Box<dyn Fn(&AudioError) + Send + Sync>>>,
+    error_callback: Mutex<Option<ErrorCallback>>,
 
     // Statistics
     stats: Mutex<RecordingStats>,

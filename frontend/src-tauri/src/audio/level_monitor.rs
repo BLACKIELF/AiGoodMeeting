@@ -28,14 +28,14 @@ pub struct AudioLevelUpdate {
 
 pub struct AudioLevelMonitor {
     monitored_devices: Arc<Mutex<Vec<String>>>,
-    streams: Arc<Mutex<Vec<cpal::Stream>>>,
+    streams: Mutex<Vec<cpal::Stream>>,
 }
 
 impl AudioLevelMonitor {
     pub fn new() -> Self {
         Self {
             monitored_devices: Arc::new(Mutex::new(Vec::new())),
-            streams: Arc::new(Mutex::new(Vec::new())),
+            streams: Mutex::new(Vec::new()),
         }
     }
 
@@ -57,8 +57,7 @@ impl AudioLevelMonitor {
 
         // Clear existing streams
         {
-            let mut streams = self.streams.lock().await;
-            streams.clear();
+            self.streams.lock().await.clear();
         }
 
         let host = cpal::default_host();
@@ -68,8 +67,7 @@ impl AudioLevelMonitor {
         for device_name in &device_names {
             if let Ok(device) = self.find_device_by_name(&host, device_name) {
                 if let Ok(stream) = self.create_level_stream(&device, device_name, level_data.clone()).await {
-                    let mut streams = self.streams.lock().await;
-                    streams.push(stream);
+                    self.streams.lock().await.push(stream);
                 } else {
                     warn!("Failed to create audio stream for device: {}", device_name);
                 }
@@ -122,8 +120,7 @@ impl AudioLevelMonitor {
 
         // Stop all streams
         {
-            let mut streams = self.streams.lock().await;
-            streams.clear(); // Dropping streams stops them
+            self.streams.lock().await.clear(); // Dropping streams stops them
         }
 
         self.monitored_devices.lock().await.clear();
@@ -278,6 +275,12 @@ impl AudioLevelMonitor {
             }
             _ => Err(anyhow::anyhow!("Unsupported sample format: {:?}", sample_format)),
         }
+    }
+}
+
+impl Default for AudioLevelMonitor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

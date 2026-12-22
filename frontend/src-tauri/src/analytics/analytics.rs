@@ -352,6 +352,7 @@ impl AnalyticsClient {
         self.track_event("custom_prompt_used", Some(properties)).await
     }
 
+    #[expect(clippy::too_many_arguments, reason = "match the existing event schema")]
     pub async fn track_meeting_ended(
         &self,
         transcription_provider: &str,
@@ -525,9 +526,12 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let capture_server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let bytes_read = stream.read(&mut request).await.unwrap();
-            assert!(String::from_utf8_lossy(&request[..bytes_read]).contains("session_ended"));
+            // HTTP headers and the JSON body may arrive in separate TCP reads.
+            let mut request = Vec::new();
+            while !String::from_utf8_lossy(&request).contains("session_ended") {
+                assert!(request.len() < 16 * 1024, "unexpected analytics payload");
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0, "missing event");
+            }
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await

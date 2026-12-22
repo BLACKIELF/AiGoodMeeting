@@ -1,13 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { version } from '../../package.json';
+import packageInfo from '../../package.json';
 import Image from 'next/image';
 import { ExternalLink } from 'lucide-react';
 import AnalyticsConsentSwitch from './AnalyticsConsentSwitch';
 import { Button } from './ui/button';
 import { SurpriseButton } from './SurpriseButton';
 import { toast } from 'sonner';
+
+const { version } = packageInfo;
 
 export function About() {
   const [currentVersion, setCurrentVersion] = useState<string>(version);

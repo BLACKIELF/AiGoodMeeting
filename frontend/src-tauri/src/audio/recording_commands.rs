@@ -15,11 +15,12 @@ use tokio::task::JoinHandle;
 
 use super::{
     recording_manager::RecordingStartError,
-    parse_audio_device,
     default_input_device,   // Get default microphone
     default_output_device,  // Get default system audio
     RecordingManager,
 };
+#[cfg(not(target_os = "macos"))]
+use super::parse_audio_device;
 use super::device_monitor::{DeviceEvent, DeviceMonitorType};
 
 // Import transcription modules
@@ -65,7 +66,7 @@ fn session_live(s: &Arc<super::RecordingState>) -> bool {
             .lock()
             .unwrap()
             .as_ref()
-            .map_or(false, |m| Arc::ptr_eq(m.get_state(), s))
+            .is_some_and(|m| Arc::ptr_eq(m.get_state(), s))
 }
 
 /// RAII guard for the stop-tail flag. Sets `IS_RECORDING_STOPPING` true on
@@ -78,15 +79,27 @@ fn session_live(s: &Arc<super::RecordingState>) -> bool {
 /// and the stuck-flag failure mode returns — add a start-time reset then.
 struct StoppingGuard;
 impl StoppingGuard {
-    fn new() -> Self {
-        IS_RECORDING_STOPPING.store(true, Ordering::SeqCst);
-        StoppingGuard
+    fn acquire() -> Result<Self, String> {
+        IS_RECORDING_STOPPING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| Self).map_err(|_| "录音正在保存，请勿重复停止。".to_owned())
     }
 }
 impl Drop for StoppingGuard {
     fn drop(&mut self) {
         IS_RECORDING_STOPPING.store(false, Ordering::SeqCst);
     }
+}
+
+// Prefer an exact inventory ID, then remove at most one legacy role suffix.
+// Resolving in memory keeps disconnected preferences and never requires a store write.
+fn selected_device(request: &str, suffix: &str, names: impl Iterator<Item = String>) -> Option<String> {
+    let legacy = request.strip_suffix(suffix);
+    let mut fallback = None;
+    for name in names {
+        if request == name { return Some(name); }
+        if legacy == Some(name.as_str()) { fallback = Some(name); }
+    }
+    fallback
 }
 
 /// Shared start-path finalize. Both start commands MUST call this so a new
@@ -172,6 +185,7 @@ fn map_recording_start_error<R: Runtime>(
 /// - `mic-unavailable` — no usable mic at all; recording proceeds with
 ///   system audio only. If system audio is also unavailable, start_streams'
 ///   own guard reports it.
+///
 /// Resolving `None` to the default is the user's actual choice, so it's silent.
 ///
 /// ponytail: sync pre-flight substitution (matches Pro), not catch-and-retry —
@@ -186,28 +200,12 @@ fn resolve_mic_or_default<R: Runtime>(
     let requested_specific = requested_name.is_some();
 
     if let Some(name) = requested_name {
-        match parse_audio_device(name) {
-            Ok(device) => {
-                let exists = cpal::default_host()
-                    .input_devices()
-                    .map(|mut it| it.any(|d| d.name().map(|n| n == device.name).unwrap_or(false)))
-                    .unwrap_or(false);
-                if exists {
-                    info!("✅ Using requested microphone: '{}'", device.name);
-                    return Some(Arc::new(device));
-                }
-                warn!(
-                    "⚠️ Requested mic '{}' not enumerated — falling back to system default",
-                    device.name
-                );
-            }
-            Err(e) => {
-                warn!(
-                    "⚠️ Requested mic '{}' not available: {} — falling back to system default",
-                    name, e
-                );
-            }
+        let inputs = cpal::default_host().input_devices().ok()
+            .into_iter().flatten().filter_map(|d| d.name().ok());
+        if let Some(id) = selected_device(name, " (input)", inputs) {
+            return Some(Arc::new(super::AudioDevice::new(id, super::devices::DeviceType::Input)));
         }
+        warn!("Saved microphone unavailable, trying the default input");
     }
 
     match default_input_device() {
@@ -237,21 +235,20 @@ fn resolve_mic_or_default<R: Runtime>(
 /// Audio" in the UI) -> default output. Returns `None` only when no output
 /// device exists — system audio is optional, mic-only recording proceeds.
 ///
-/// ponytail: no cpal enumeration check (unlike the mic helper) — Linux system
-/// devices are Pulse/ALSA monitor *inputs* tagged Output, so output_devices()
-/// would false-negative them. stream.rs still hard-fails on a missing device.
 fn resolve_system_or_default(requested_name: Option<&str>) -> Option<Arc<super::AudioDevice>> {
     if let Some(name) = requested_name {
-        match parse_audio_device(name) {
-            Ok(device) => {
-                info!("✅ Using requested system audio: '{}'", device.name);
-                return Some(Arc::new(device));
+        #[cfg(target_os = "macos")]
+        {
+            use cpal::traits::{DeviceTrait, HostTrait};
+            let outputs = cpal::default_host().output_devices().ok()
+                .into_iter().flatten().filter_map(|d| d.name().ok());
+            if let Some(id) = selected_device(name, " (output)", outputs) {
+                return Some(Arc::new(super::AudioDevice::new(id, super::devices::DeviceType::Output)));
             }
-            Err(e) => warn!(
-                "⚠️ Requested system audio '{}' not available: {} — falling back to system default",
-                name, e
-            ),
         }
+        #[cfg(not(target_os = "macos"))]
+        if let Ok(device) = parse_audio_device(name) { return Some(Arc::new(device)); }
+        warn!("Saved output unavailable, trying the default output");
     }
 
     match default_output_device() {
@@ -318,7 +315,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Check if already recording
     let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
     info!("🔍 IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state {
+    if current_recording_state || IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
         return Err("Recording already in progress".to_string());
     }
 
@@ -425,6 +422,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
     finalize_recording_start();
+    crate::aigood_suite_bridge::refresh(&app);
     drop(engine_lifecycle_guard);
 
     // Start optimized parallel transcription task and store handle
@@ -508,7 +506,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Check if already recording
     let current_recording_state = IS_RECORDING.load(Ordering::SeqCst);
     info!("🔍 IS_RECORDING state check: {}", current_recording_state);
-    if current_recording_state {
+    if current_recording_state || IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
         return Err("Recording already in progress".to_string());
     }
 
@@ -612,6 +610,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
     finalize_recording_start();
+    crate::aigood_suite_bridge::refresh(&app);
     drop(engine_lifecycle_guard);
 
     // Start optimized parallel transcription task and store handle
@@ -687,6 +686,8 @@ pub async fn stop_recording<R: Runtime>(
         return Ok(());
     }
 
+    let _stopping_guard = StoppingGuard::acquire()?;
+
     // Emit shutdown progress to frontend
     let _ = app.emit(
         "recording-shutdown-progress",
@@ -703,13 +704,7 @@ pub async fn stop_recording<R: Runtime>(
         global_manager.take()
     };
 
-    // Mark the stop tail as in progress so a mic-disconnect fallback that was
-    // queued before Stop short-circuits instead of retrying against the taken
-    // manager. IS_RECORDING itself stays true until the tail completes — the
-    // frontend polls it to keep the stop UI up. RAII so a panic in the tail
-    // below can't leave the flag stuck true.
-    let _stopping_guard = StoppingGuard::new();
-
+    let mut warnings = Vec::new();
     let stop_result = if let Some(mut manager) = manager_for_cleanup {
         // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
         info!("🚀 Using FORCE FLUSH to eliminate pipeline accumulation delays");
@@ -730,7 +725,7 @@ pub async fn stop_recording<R: Runtime>(
         }
         Err(e) => {
             error!("❌ Failed to stop audio streams: {}", e);
-            return Err(format!("Failed to stop audio streams: {}", e)); // _stopping_guard clears on return
+            warnings.push("音频采集未能正常结束，请核对录音末尾。");
         }
     }
 
@@ -754,14 +749,14 @@ pub async fn stop_recording<R: Runtime>(
         }),
     );
 
-    // Wait for transcription task with enhanced progress monitoring (NO TIMEOUT - we must process all chunks)
+    // Drain the transcription task before releasing the model.
     let transcription_task = {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         global_task.take()
     };
 
-    if let Some(task_handle) = transcription_task {
-        info!("⏳ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
+    if let Some(mut task_handle) = transcription_task {
+        info!("⏳ Waiting for the remaining transcription chunks");
 
         // Enhanced progress monitoring during shutdown
         let progress_app = app.clone();
@@ -789,18 +784,20 @@ pub async fn stop_recording<R: Runtime>(
         // Wait up to 10 minutes for transcription completion to prevent indefinite hangs
         match tokio::time::timeout(
             tokio::time::Duration::from_secs(600), // 10 minutes max
-            task_handle
+            &mut task_handle
         ).await {
             Ok(Ok(())) => {
                 info!("✅ ALL transcription chunks processed successfully - no data lost");
             }
             Ok(Err(e)) => {
                 warn!("⚠️ Transcription task completed with error: {:?}", e);
-                // Continue anyway - the worker may have processed most chunks
+                warnings.push("转写任务异常结束，请检查末尾文字。");
             }
             Err(_) => {
                 warn!("⏱️ Transcription timeout (10 minutes) reached, continuing shutdown to prevent indefinite hang");
-                // Continue shutdown even on timeout - better to lose some chunks than hang forever
+                warnings.push("转写等待超时，末尾文字可能不完整。");
+                task_handle.abort();
+                let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), task_handle).await;
             }
         }
 
@@ -1032,11 +1029,11 @@ pub async fn stop_recording<R: Runtime>(
                     "⚠️ Error during recording cleanup (transcripts preserved): {}",
                     e
                 );
-                // Don't fail shutdown - transcripts are already preserved
+                warnings.push("录音文件保存失败，请核对已保存的转写和原始音频。");
             }
             Err(_) => {
                 warn!("⏱️ File I/O timeout (5 minutes) reached during save, continuing shutdown");
-                // Don't fail shutdown - transcripts are already preserved
+                warnings.push("录音文件保存超时，请检查磁盘空间和录音目录。");
             }
         }
 
@@ -1049,6 +1046,7 @@ pub async fn stop_recording<R: Runtime>(
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
     IS_RECORDING.store(false, Ordering::SeqCst);
+    crate::aigood_suite_bridge::refresh(&app);
     // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
 
     // Step 4.5: Prepare metadata for frontend (NO database save)
@@ -1084,6 +1082,7 @@ pub async fn stop_recording<R: Runtime>(
         "recording-stopped",
         serde_json::json!({
             "message": "Recording stopped - frontend will save after all transcripts received",
+            "warnings": warnings,
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str
         }),
@@ -1093,7 +1092,7 @@ pub async fn stop_recording<R: Runtime>(
     // Update tray menu to reflect stopped state
     crate::tray::update_tray_menu(&app);
 
-    info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
+    info!("Recording stopped with {} warning(s)", warnings.len());
     Ok(())
 }
 
@@ -1693,5 +1692,29 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_legacy_and_exact_devices_without_overwriting_offline_preferences() {
+        let mic = |name: &str| selected_device(name, " (input)", ["USB", "AirPods (input)"].map(String::from).into_iter());
+        assert_eq!(mic("USB (input)").as_deref(), Some("USB"));
+        assert_eq!(mic("USB").as_deref(), Some("USB"));
+        assert_eq!(mic("AirPods (input)").as_deref(), Some("AirPods (input)"));
+        assert_eq!(mic("USB (output)"), None);
+        assert_eq!(mic("offline (input)"), None);
+        assert_eq!(selected_device("offline (output)", " (output)", std::iter::empty()), None);
+    }
+
+    #[test]
+    fn only_one_shutdown_owns_the_manager() {
+        let guard = StoppingGuard::acquire().unwrap();
+        assert!(StoppingGuard::acquire().is_err());
+        drop(guard);
+        assert!(StoppingGuard::acquire().is_ok());
     }
 }

@@ -46,6 +46,7 @@ pub struct TranscriptResult {
 }
 
 /// Trait for transcription providers (Whisper, Parakeet, future providers)
+#[expect(clippy::double_must_use, reason = "async_trait generates the attribute on boxed futures")]
 #[async_trait]
 pub trait TranscriptionProvider: Send + Sync {
     /// Transcribe audio samples to text

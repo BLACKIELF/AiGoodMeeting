@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use encoding_rs;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -43,7 +42,7 @@ enum Request {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Response {
+enum Reply {
     Response { text: String, error: Option<String> },
     Pong,
     Goodbye,
@@ -147,7 +146,7 @@ fn detect_vram_gb() -> f32 {
         }
     }
 
-    /// TODO: Vulkan VRAM detection
+    // TODO: Vulkan VRAM detection
 
     eprintln!("VRAM detection not available, using conservative estimate");
     4.0 // Conservative fallback
@@ -387,7 +386,7 @@ impl ModelState {
         let mut batch = LlamaBatch::new(batch_size, 1);
 
         let last_index: i32 = (tokens_list.len() - 1) as i32;
-        for (i, token) in (0_i32..).zip(tokens_list.into_iter()) {
+        for (i, token) in (0_i32..).zip(tokens_list) {
             let is_last = i == last_index;
             batch
                 .add(token, i, &[0], is_last)
@@ -538,7 +537,7 @@ impl ModelState {
 // Main Loop with Keep-Alive Protocol
 // ============================================================================
 
-fn send_response(response: &Response) -> Result<()> {
+fn send_response(response: &Reply) -> Result<()> {
     let json = serde_json::to_string(response)?;
     println!("{}", json);
     io::stdout().flush()?;
@@ -567,7 +566,7 @@ fn main() -> Result<()> {
         // Check idle timeout
         if state.seconds_since_activity() > idle_timeout_secs {
             eprintln!("💤 Idle timeout reached, shutting down");
-            send_response(&Response::Goodbye)?;
+            send_response(&Reply::Goodbye)?;
             break;
         }
 
@@ -619,7 +618,7 @@ fn main() -> Result<()> {
                         if let Some(path_str) = model_path {
                             let path = PathBuf::from(path_str);
                             if let Err(e) = state.load_model_if_needed(path, context_size) {
-                                send_response(&Response::Response {
+                                send_response(&Reply::Response {
                                     text: String::new(),
                                     error: Some(format!("Failed to load model: {}", e)),
                                 })?;
@@ -635,10 +634,10 @@ fn main() -> Result<()> {
                             stop_tokens,
                         ) {
                             Ok(text) => {
-                                send_response(&Response::Response { text, error: None })?;
+                                send_response(&Reply::Response { text, error: None })?;
                             }
                             Err(e) => {
-                                send_response(&Response::Response {
+                                send_response(&Reply::Response {
                                     text: String::new(),
                                     error: Some(format!("Generation failed: {}", e)),
                                 })?;
@@ -647,16 +646,16 @@ fn main() -> Result<()> {
                     }
                     Ok(Request::Ping) => {
                         state.update_activity();
-                        send_response(&Response::Pong)?;
+                        send_response(&Reply::Pong)?;
                     }
                     Ok(Request::Shutdown) => {
                         eprintln!("🛑 Shutdown requested");
-                        send_response(&Response::Goodbye)?;
+                        send_response(&Reply::Goodbye)?;
                         break;
                     }
                     Err(e) => {
                         eprintln!("❌ Failed to parse request: {}", e);
-                        send_response(&Response::Error {
+                        send_response(&Reply::Error {
                             message: format!("Invalid request: {}", e),
                         })?;
                     }

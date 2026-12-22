@@ -162,6 +162,8 @@ fn register_device_change_listeners(
     Some(DeviceChangeListenerGuard { data_ptr })
 }
 
+type DeviceMailbox = Arc<std::sync::Mutex<Option<(String, Option<String>)>>>;
+
 /// Audio device monitor that detects disconnects and reconnects
 pub struct AudioDeviceMonitor {
     monitor_handle: Option<JoinHandle<()>>,
@@ -174,7 +176,7 @@ pub struct AudioDeviceMonitor {
     /// the new device names are written here. The monitor loop reads it on
     /// its next poll cycle and updates its tracked device list.
     /// Format: (new_mic_name, optional_new_system_name)
-    device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
+    device_update_mailbox: DeviceMailbox,
 }
 
 impl AudioDeviceMonitor {
@@ -274,7 +276,7 @@ impl AudioDeviceMonitor {
         event_sender: mpsc::UnboundedSender<DeviceEvent>,
         stop_signal: Arc<tokio::sync::Notify>,
         device_change_notify: Arc<tokio::sync::Notify>,
-        device_update_mailbox: Arc<std::sync::Mutex<Option<(String, Option<String>)>>>,
+        device_update_mailbox: DeviceMailbox,
     ) {
         let mut last_device_list = Vec::new();
         let check_interval = Duration::from_secs(2); // Poll every 2 seconds

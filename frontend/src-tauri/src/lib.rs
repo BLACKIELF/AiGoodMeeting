@@ -28,13 +28,7 @@ macro_rules! perf_trace {
     ($($arg:tt)*) => {};
 }
 
-// Make these macros available to other modules
-pub(crate) use perf_debug;
-pub(crate) use perf_trace;
-
-// Re-export async logging macros for external use (removed due to macro conflicts)
-
-// Declare audio module
+mod aigood_suite_bridge;
 pub mod agent_handoff;
 pub mod analytics;
 #[cfg(target_os = "macos")]
@@ -282,31 +276,20 @@ fn get_transcription_status() -> TranscriptionStatus {
 }
 
 #[tauri::command]
-fn read_audio_file(file_path: String) -> Result<Vec<u8>, String> {
-    match std::fs::read(&file_path) {
-        Ok(data) => Ok(data),
-        Err(e) => Err(format!("Failed to read audio file: {}", e)),
+async fn read_audio_file(
+    state: tauri::State<'_, state::AppState>, file_path: String,
+) -> Result<Vec<u8>, String> {
+    let denied = "只能读取已保存会议目录下的录音。";
+    let file = std::path::Path::new(&file_path);
+    let folder = file.parent().filter(|p| p.is_absolute()).ok_or(denied)?;
+    let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM meetings WHERE folder_path = ?)")
+        .bind(folder.to_str().ok_or(denied)?).fetch_one(state.db_manager.pool()).await
+        .map_err(|_| "无法核对录音目录。")?;
+    if !known || file.is_symlink()
+        || audio::retranscription::find_audio_file(folder).map_err(|_| denied)? != file {
+        return Err(denied.into());
     }
-}
-
-#[tauri::command]
-async fn save_transcript(file_path: String, content: String) -> Result<(), String> {
-    log_info!("Saving transcript to: {}", file_path);
-
-    // Ensure parent directory exists
-    if let Some(parent) = std::path::Path::new(&file_path).parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory: {}", e))?;
-        }
-    }
-
-    // Write content to file
-    std::fs::write(&file_path, content)
-        .map_err(|e| format!("Failed to write transcript: {}", e))?;
-
-    log_info!("Transcript saved successfully");
-    Ok(())
+    tokio::fs::read(file).await.map_err(|_| "无法读取会议录音。".into())
 }
 
 // Audio level monitoring commands
@@ -461,13 +444,10 @@ pub fn run() {
 
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            log_info!(
-                "Second app instance requested with args: {:?}, cwd: {:?}",
-                args,
-                cwd
-            );
-
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            for arg in args {
+                aigood_suite_bridge::receive(app, &arg);
+            }
             tray::focus_main_window(app);
         }));
     }
@@ -482,6 +462,7 @@ pub fn run() {
         .manage(Arc::new(RwLock::new(
             None::<notifications::manager::NotificationManager<tauri::Wry>>,
         )) as NotificationManagerState<tauri::Wry>)
+        .manage(aigood_suite_bridge::PendingRoute::default())
         .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
         .setup(|_app| {
@@ -548,7 +529,7 @@ pub fn run() {
             });
 
             // Set models directory to use app_data_dir (unified storage location)
-            whisper_engine::commands::set_models_directory(&_app.handle());
+            whisper_engine::commands::set_models_directory(_app.handle());
 
             // Initialize Whisper engine on startup
             tauri::async_runtime::spawn(async {
@@ -558,7 +539,7 @@ pub fn run() {
             });
 
             // Set Parakeet models directory
-            parakeet_engine::commands::set_models_directory(&_app.handle());
+            parakeet_engine::commands::set_models_directory(_app.handle());
 
             // Initialize Parakeet engine on startup
             tauri::async_runtime::spawn(async {
@@ -591,9 +572,10 @@ pub fn run() {
 
             // Initialize database (handles first launch detection and conditional setup)
             tauri::async_runtime::block_on(async {
-                database::setup::initialize_database_on_startup(&_app.handle()).await
+                database::setup::initialize_database_on_startup(_app.handle()).await
             })
             .expect("Failed to initialize database");
+            aigood_suite_bridge::refresh(_app.handle());
 
             // Initialize bundled templates directory for dynamic template discovery
             log::info!("Initializing bundled templates directory...");
@@ -625,7 +607,6 @@ pub fn run() {
             is_recording,
             get_transcription_status,
             read_audio_file,
-            save_transcript,
             analytics::commands::init_analytics,
             analytics::commands::disable_analytics,
             analytics::commands::track_event,
@@ -855,6 +836,10 @@ pub fn run() {
             feishu::feishu_list_chats,
             feishu::export_meeting_document,
             // Agent handoff commands
+            aigood_suite_bridge::take_aigoodmeeting_link,
+            aigood_suite_bridge::get_aigoodbro_link_status,
+            aigood_suite_bridge::handoff_meeting_to_aigoodbro,
+            aigood_suite_bridge::open_aigoodbro,
             agent_handoff::agent_get_config,
             agent_handoff::agent_save_config,
             agent_handoff::agent_detect_installations,
@@ -871,6 +856,10 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|_app_handle, event| {
             match event {
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Opened { urls } => {
+                    for url in urls { aigood_suite_bridge::receive(_app_handle, url.as_str()); }
+                }
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
                     tray::focus_main_window(_app_handle);

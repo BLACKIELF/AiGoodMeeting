@@ -96,7 +96,7 @@ impl CoreAudioCapture {
             })?;
 
         // Get tap information
-        let tap_uid = tap.uid().unwrap_or_else(|_| cf::Uuid::new().to_cf_string());
+        let tap_uid = tap.uid().map_err(|e| anyhow::anyhow!("无法获取系统声音采集标识：{e:?}"))?;
         let tap_asbd = tap.asbd();
 
         match tap_asbd {
@@ -113,7 +113,7 @@ impl CoreAudioCapture {
         // Create sub-tap dictionary
         let sub_tap = cf::DictionaryOf::with_keys_values(
             &[ca::sub_device_keys::uid()],
-            &[tap.uid().unwrap().as_type_ref()],
+            &[tap_uid.as_type_ref()],
         );
 
         // Create aggregate device descriptor
@@ -164,7 +164,7 @@ impl CoreAudioCapture {
             _output_time: &cat::AudioTimeStamp,
             ctx: Option<&mut AudioContext>,
         ) -> os::Status {
-            let ctx = ctx.unwrap();
+            let Some(ctx) = ctx else { return os::Status::NO_ERR };
 
             // Check for sample rate changes
             let after = device
@@ -189,7 +189,7 @@ impl CoreAudioCapture {
                 let byte_count = first_buffer.data_bytes_size as usize;
                 let float_count = byte_count / std::mem::size_of::<f32>();
 
-                if float_count > 0 && first_buffer.data != std::ptr::null_mut() {
+                if float_count > 0 && !first_buffer.data.is_null() {
                     let data = unsafe {
                         std::slice::from_raw_parts(first_buffer.data as *const f32, float_count)
                     };
@@ -316,7 +316,7 @@ fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
 
     if pushed > 0 {
         let should_wake = {
-            let mut waker_state = ctx.waker_state.lock().unwrap();
+            let mut waker_state = ctx.waker_state.lock().unwrap_or_else(|err| err.into_inner());
             if !waker_state.has_data {
                 waker_state.has_data = true;
                 waker_state.waker.take()
@@ -363,11 +363,16 @@ impl Stream for CoreAudioStream {
 
         // No data available, register waker and return pending
         {
-            let mut state = self.waker_state.lock().unwrap();
+            let mut state = self.waker_state.lock().unwrap_or_else(|err| err.into_inner());
             state.has_data = false;
             state.waker = Some(cx.waker().clone());
         }
 
+        // A final callback may have filled the ring between the empty read
+        // and registration. A silent output device may never wake us again.
+        if let Some(sample) = self.consumer.try_pop() {
+            return Poll::Ready(Some(sample));
+        }
         Poll::Pending
     }
 }
@@ -432,15 +437,14 @@ mod tests {
 
         info!("Stream sample rate: {} Hz", stream.sample_rate());
 
-        // Collect some samples
-        let mut sample_count = 0;
-        while sample_count < 48000 { // 1 second at 48kHz
-            if let Some(_sample) = stream.next().await {
-                sample_count += 1;
+        let count = stream.sample_rate() as usize;
+        assert!(count > 0, "missing sample rate");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for _ in 0..count {
+                stream.next().await.expect("Core Audio stream ended early");
             }
-        }
-
-        info!("Collected {} samples", sample_count);
-        assert!(sample_count >= 48000);
+        })
+        .await
+        .expect("Core Audio did not deliver one second of samples");
     }
 }

@@ -5,6 +5,7 @@ import { BlockNoteSummaryView, BlockNoteSummaryViewRef } from '@/components/AISu
 import { EmptyStateSummary } from '@/components/EmptyStateSummary';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { SummaryGeneratorButtonGroup } from './SummaryGeneratorButtonGroup';
+import { AiGoodBroButton } from './AiGoodBroButton';
 import { SummaryUpdaterButtonGroup } from './SummaryUpdaterButtonGroup';
 import type { ExportDocumentFormat } from '@/lib/document-export';
 import Analytics from '@/lib/analytics';
@@ -262,7 +263,7 @@ export function SummaryPanel({
       {/* Top-level actions — always visible, same pattern as TranscriptPanel */}
       <div className="shrink-0 border-b border-border px-4 py-3.5">
         <div className="agb-toolbar flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
-          <div className="flex-shrink-0 min-w-0">
+          <div className="min-w-0 max-w-full">
             <SummaryGeneratorButtonGroup
               modelConfig={modelConfig}
               setModelConfig={setModelConfig}
@@ -283,7 +284,7 @@ export function SummaryPanel({
           </div>
 
           {hasSummary && !isSummaryLoading ? (
-            <div className="flex-shrink-0">
+            <div className="min-w-0 max-w-full">
               <SummaryUpdaterButtonGroup
                 isSaving={isSaving}
                 isDirty={isSummaryDirty}
@@ -297,7 +298,7 @@ export function SummaryPanel({
               />
             </div>
           ) : onSendToAgent && transcripts.length > 0 && !isSummaryLoading ? (
-            <div className="flex-shrink-0">
+            <div className="min-w-0 max-w-full">
               <Button
                 variant="default"
                 size="sm"
@@ -311,6 +312,10 @@ export function SummaryPanel({
               </Button>
             </div>
           ) : null}
+          {(hasSummary || transcripts.length > 0) && !isSummaryLoading && (
+            <AiGoodBroButton meetingId={meeting.id} customPrompt={customPrompt}
+              pending={isSaving || isSummaryDirty || isSpeakerTranscriptBusy} />
+          )}
         </div>
       </div>
 
