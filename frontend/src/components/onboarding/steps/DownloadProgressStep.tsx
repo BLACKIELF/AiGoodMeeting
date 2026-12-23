@@ -11,7 +11,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { getSummaryModelSizeLabel, getSummaryModelSizeMb } from '@/lib/onboarding-summary-model';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
-const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
+import { getProviderCommands, hasDownloadingModel } from '@/lib/transcription-model-readiness';
 const DOWNLOAD_CARD_LABELS: Record<string, string> = {
   'Transcription Engine': '转写模型',
   'Summary Engine': '纪要模型',
@@ -33,7 +33,6 @@ export function DownloadProgressStep() {
     goNext,
     selectedSummaryModel,
     recommendedSummaryModel,
-    parakeetDownloaded,
     setParakeetDownloaded,
     summaryModelDownloaded,
     setSummaryModelDownloaded,
@@ -43,13 +42,70 @@ export function DownloadProgressStep() {
 
   const [isMac, setIsMac] = useState(false);
 
-  const [parakeetState, setParakeetState] = useState<DownloadState>({
-    status: parakeetDownloaded ? 'completed' : 'waiting',
-    progress: parakeetDownloaded ? 100 : 0,
-    downloadedMb: 0,
-    totalMb: 670,
-    speedMbps: 0,
+  const [speechModel, setSpeechModel] = useState('');
+  const [speechState, setSpeechState] = useState<DownloadState>({
+    status: 'waiting', progress: 0, downloadedMb: 0, totalMb: 0, speedMbps: 0,
   });
+  const speechReady = speechState.status === 'completed';
+  const [attempt, setAttempt] = useState(0);
+
+  // Resolve the same selection used by recording. Re-entering setup must not
+  // download a second model or require Parakeet on a Chinese installation.
+  useEffect(() => {
+    let closed = false;
+    const unsubscribers: Array<() => void> = [];
+    const register = async <T,>(event: string, handler: (payload: T) => void) => {
+      const off = await listen<T>(event, ({ payload }) => { if (!closed) handler(payload); });
+      if (closed) off(); else unsubscribers.push(off);
+    };
+    const fail = (error: unknown) => {
+      if (!closed) setSpeechState(prev => ({ ...prev, status: 'error', error: toUserMessage(error, '转写模型准备失败，请重试。') }));
+    };
+    const prepare = async () => {
+      const config = await invoke<{ provider: string; model: string }>('api_get_transcript_config');
+      const commands = getProviderCommands(config.provider);
+      if (!commands) throw new Error('请在设置中选择本地语音模型。');
+      const parakeet = config.provider === 'parakeet';
+      const name = config.model;
+      const prefix = parakeet ? 'parakeet-' : '';
+      await invoke(commands.initialize);
+      const inspect = async () => {
+        const models = await invoke<Array<{ name: string; size_mb: number; status: unknown }>>(commands.getAvailableModels);
+        return models.find(model => model.name === name);
+      };
+      const markReady = () => {
+        if (closed) return;
+        if (parakeet) setParakeetDownloaded(true);
+        setSpeechState(prev => ({ ...prev, status: 'completed', progress: 100, downloadedMb: prev.totalMb }));
+      };
+      await register<ParakeetDownloadProgressEvent>(prefix + 'model-download-progress', event => {
+        if (event.modelName !== name) return;
+        setSpeechState(prev => ({
+          ...prev, status: event.status === 'cancelled' ? 'cancelled' : 'downloading',
+          progress: event.progress, downloadedMb: event.downloaded_mb ?? prev.totalMb * event.progress / 100,
+          totalMb: event.total_mb ?? prev.totalMb, speedMbps: event.speed_mbps ?? 0,
+        }));
+      });
+      await register<{ modelName: string }>(prefix + 'model-download-complete', event => {
+        if (event.modelName === name) markReady();
+      });
+      await register<{ modelName: string; error: string }>(prefix + 'model-download-error', event => {
+        if (event.modelName === name) fail(event.error);
+      });
+      const model = await inspect();
+      if (closed) return;
+      if (!model) throw new Error('找不到已选择的转写模型。');
+      setSpeechModel((parakeet ? 'Parakeet · ' : 'Whisper · ') + name);
+      setSpeechState(prev => ({ ...prev, status: 'downloading', totalMb: model.size_mb, progress: 0 }));
+      if (model.status === 'Available') return markReady();
+      if (hasDownloadingModel([model])) return;
+      const command = parakeet ? (attempt ? 'parakeet_retry_download' : 'parakeet_download_model') : 'whisper_download_model';
+      await invoke(command, { modelName: name });
+      if (!closed && (await inspect())?.status === 'Available') markReady();
+    };
+    void prepare().catch(fail);
+    return () => { closed = true; unsubscribers.forEach(off => off()); };
+  }, [attempt, setParakeetDownloaded]);
 
   const [summaryState, setSummaryState] = useState<DownloadState>({
     status: summaryModelDownloaded ? 'completed' : 'waiting',
@@ -60,52 +116,12 @@ export function DownloadProgressStep() {
   });
 
   const [isCompleting, setIsCompleting] = useState(false);
-  const parakeetDownloadStartedRef = useRef(false);
   const summaryDownloadStartedRef = useRef(false);
-  const retryingRef = useRef(false);
   const retryingSummaryRef = useRef(false);
 
-  // Retry download handler
-  const handleRetryDownload = async () => {
-    // Prevent multiple simultaneous retries
-    if (retryingRef.current) {
-      console.log('[DownloadProgressStep] Retry already in progress, ignoring');
-      return;
-    }
-
-    console.log('[DownloadProgressStep] Retrying Parakeet download');
-    retryingRef.current = true;
-
-    // Reset error state
-    setParakeetState((prev) => ({
-      ...prev,
-      status: 'waiting',
-      error: undefined,
-      progress: 0,
-      downloadedMb: 0,
-      speedMbps: 0,
-    }));
-
-    try {
-      await invoke('parakeet_retry_download', { modelName: PARAKEET_MODEL });
-      // Progress events will update state
-    } catch (error) {
-      console.error('[DownloadProgressStep] Retry failed:', error);
-      setParakeetState((prev) => ({
-        ...prev,
-        status: 'error',
-        error: toUserMessage(error, '重新下载失败，请检查网络后重试。'),
-      }));
-
-      toast.error('重新下载失败', {
-        description: '请检查网络后重试。',
-      });
-    } finally {
-      // Allow retry again after 2 seconds
-      setTimeout(() => {
-        retryingRef.current = false;
-      }, 2000);
-    }
+  const handleRetryDownload = () => {
+    setSpeechState(prev => ({ ...prev, status: 'waiting', error: undefined }));
+    setAttempt(value => value + 1);
   };
 
   // Retry summary download handler
@@ -170,26 +186,6 @@ export function DownloadProgressStep() {
     checkPlatform();
   }, []);
 
-  // Start the required transcription model immediately; summary readiness must not block it.
-  useEffect(() => {
-    if (parakeetDownloadStartedRef.current) return;
-    parakeetDownloadStartedRef.current = true;
-
-    if (!parakeetDownloaded) {
-      setParakeetState((prev) => ({ ...prev, status: 'downloading' }));
-    }
-
-    startBackgroundDownloads({
-      includeParakeet: true,
-      includeSummary: false,
-    }).catch((error) => {
-      console.error('Failed to start Parakeet download:', error);
-      if (!parakeetDownloaded) {
-        setParakeetState((prev) => ({ ...prev, status: 'error', error: toUserMessage(error, '模型下载未能开始，请重试。') }));
-      }
-    });
-  }, []);
-
   // Start the selected summary model only after the backend recommendation is known.
   useEffect(() => {
     if (summaryDownloadStartedRef.current) return;
@@ -198,71 +194,6 @@ export function DownloadProgressStep() {
 
     startSummaryDownload();
   }, [selectedSummaryModel]);
-
-  // Listen to Parakeet download progress
-  useEffect(() => {
-    const unlistenProgress = listen<ParakeetDownloadProgressEvent>(
-      'parakeet-model-download-progress',
-      (event) => {
-        const { modelName, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
-        if (modelName !== PARAKEET_MODEL) return;
-
-        if (status === 'cancelled') {
-          setParakeetState((prev) => ({
-            ...prev,
-            status: 'cancelled',
-            progress: 0,
-            downloadedMb: 0,
-            speedMbps: 0,
-          }));
-          setParakeetDownloaded(false);
-          return;
-        }
-
-        setParakeetState((prev) => ({
-          ...prev,
-          status: status === 'completed' ? 'completed' : 'downloading',
-          progress,
-          downloadedMb: downloaded_mb ?? prev.downloadedMb,
-          totalMb: total_mb ?? prev.totalMb,
-          speedMbps: speed_mbps ?? prev.speedMbps,
-        }));
-
-        if (status === 'completed') {
-          setParakeetDownloaded(true);
-        }
-      }
-    );
-
-    const unlistenComplete = listen<{ modelName: string }>(
-      'parakeet-model-download-complete',
-      (event) => {
-        if (event.payload.modelName === PARAKEET_MODEL) {
-          setParakeetState((prev) => ({ ...prev, status: 'completed', progress: 100 }));
-          setParakeetDownloaded(true);
-        }
-      }
-    );
-
-    const unlistenError = listen<{ modelName: string; error: string }>(
-      'parakeet-model-download-error',
-      (event) => {
-        if (event.payload.modelName === PARAKEET_MODEL) {
-          setParakeetState((prev) => ({
-            ...prev,
-            status: 'error',
-            error: toUserMessage(event.payload.error, '模型下载失败，请重试。'),
-          }));
-        }
-      }
-    );
-
-    return () => {
-      unlistenProgress.then((fn) => fn());
-      unlistenComplete.then((fn) => fn());
-      unlistenError.then((fn) => fn());
-    };
-  }, []);
 
   // Listen to Summary Model download progress (always downloading for builtin-ai)
   useEffect(() => {
@@ -343,34 +274,9 @@ export function DownloadProgressStep() {
   };
 
   const handleContinue = async () => {
-    // Verify actual model availability (catches state drift)
-    try {
-      await invoke('parakeet_init');
-      const actuallyAvailable = await invoke<boolean>('parakeet_has_available_models');
-
-      if (actuallyAvailable && !parakeetDownloaded) {
-        console.log('[DownloadProgressStep] Model available but state not updated');
-        setParakeetDownloaded(true);
-        setParakeetState((prev) => ({
-          ...prev,
-          status: 'completed',
-          progress: 100,
-        }));
-      } else if (
-        !actuallyAvailable &&
-        (parakeetState.status === 'error' || parakeetState.status === 'cancelled')
-      ) {
-        toast.error('需要转写模型', {
-          description: '请重新下载转写模型后继续。',
-        });
-        return;
-      }
-    } catch (error) {
-      console.warn('[DownloadProgressStep] Failed to verify model:', error);
-    }
-
+    if (!speechReady) return;
     // Check if downloads are complete for toast notification
-    const downloadsComplete = parakeetState.status === 'completed' &&
+    const downloadsComplete = speechState.status === 'completed' &&
       summaryState.status === 'completed';
 
     // Show toast if downloads still in progress
@@ -496,7 +402,7 @@ export function DownloadProgressStep() {
   return (
     <OnboardingContainer
       title="正在准备模型"
-      description="下载转写模型后即可开始使用。"
+      description="优先使用已有的本地转写模型。"
       step={3}
       totalSteps={isMac ? 4 : 3}
     >
@@ -506,8 +412,8 @@ export function DownloadProgressStep() {
           {renderDownloadCard(
             'Transcription Engine',
             <Mic className="w-5 h-5 text-gray-600" />,
-            parakeetState,
-            '~670 MB'
+            speechState,
+            speechModel
           )}
 
           {renderDownloadCard(
@@ -519,9 +425,9 @@ export function DownloadProgressStep() {
           )}
         </div>
 
-        {/* Info Message - Only show when Parakeet is downloaded */}
+        {/* Info Message - Only show when speech recognition is ready */}
         <AnimatePresence>
-          {parakeetDownloaded && !summaryModelDownloaded && (
+          {speechReady && !summaryModelDownloaded && (
             <motion.div
               initial={{ opacity: 0, y: -10 }}
               animate={{ opacity: 1, y: 0 }}
@@ -546,10 +452,10 @@ export function DownloadProgressStep() {
         <div className="w-full max-w-xs">
           <Button
             onClick={handleContinue}
-            disabled={!parakeetDownloaded || isCompleting}
+            disabled={!speechReady || isCompleting}
             className="w-full h-11 bg-gray-900 hover:bg-gray-800 text-white disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {(isCompleting || !parakeetDownloaded) ? (
+            {(isCompleting || !speechReady) ? (
               <Loader2 className="w-4 h-4 mr-2 animate-spin" />
             ) : (
               '继续'

@@ -21,6 +21,7 @@ pub enum StreamBackend {
     #[cfg(target_os = "macos")]
     CoreAudio {
         task: Option<tokio::task::JoinHandle<()>>,
+        stop: tokio_util::sync::CancellationToken,
     },
 }
 
@@ -183,6 +184,8 @@ impl AudioStream {
         // The stream needs to be polled continuously to produce samples
         let device_name = device.name.clone();
         info!("🔊 Stream: Spawning tokio task to poll Core Audio stream...");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cancelled = stop.clone();
         let task = tokio::spawn({
             let capture = capture.clone();
             let mut stream = core_stream;
@@ -196,13 +199,15 @@ impl AudioStream {
 
                 info!("✅ Stream: Core Audio processing task started for {}", device_name);
 
-                let mut _sample_count = 0u64;
-                while let Some(sample) = stream.next().await {
-                    _sample_count += 1;
-                    // if _sample_count % 48000 == 0 {
-                    //     info!("📊 Stream: Received {} samples from Core Audio stream", _sample_count);
-                    // }
-
+                loop {
+                    let sample = tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => break,
+                        sample = stream.next() => match sample {
+                            Some(sample) => sample,
+                            None => break,
+                        },
+                    };
                     buffer.push(sample);
                     frame_count += 1;
 
@@ -211,6 +216,7 @@ impl AudioStream {
                         capture.process_audio_data(&buffer);
                         buffer.clear();
                         frame_count = 0;
+                        tokio::task::yield_now().await;
                     }
                 }
 
@@ -229,6 +235,7 @@ impl AudioStream {
             device: device.clone(),
             backend: StreamBackend::CoreAudio {
                 task: Some(task),
+                stop,
             },
         })
     }
@@ -332,15 +339,11 @@ impl AudioStream {
                 drop(stream);
             }
             #[cfg(target_os = "macos")]
-            StreamBackend::CoreAudio { task } => {
-                // Abort the processing task and wait briefly for cleanup
-                if let Some(task_handle) = task {
-                    info!("Aborting Core Audio task...");
-                    task_handle.abort();
-                    // Give the runtime a moment to clean up the aborted task
-                    // This helps ensure Arc references in the closure are dropped
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    info!("Core Audio task aborted");
+            StreamBackend::CoreAudio { task, stop } => {
+                // Synchronous fallback for Drop and device replacement.
+                stop.cancel();
+                if let Some(task) = task {
+                    task.abort();
                 }
             }
         }
@@ -424,6 +427,29 @@ impl AudioStreamManager {
         }
 
         Ok(())
+    }
+
+    /// Drain the final partial Core Audio callback before closing the pipeline.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(AudioStream {
+            backend: StreamBackend::CoreAudio { stop, task },
+            ..
+        }) = &mut self.system_stream {
+            stop.cancel();
+            if let Some(mut handle) = task.take() {
+                let result = match tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle).await {
+                    Ok(joined) => joined.map_err(anyhow::Error::from),
+                    Err(_) => {
+                        handle.abort();
+                        let _ = handle.await;
+                        Err(anyhow::anyhow!("Core Audio shutdown timed out"))
+                    }
+                };
+                return self.stop_streams().and(result);
+            }
+        }
+        self.stop_streams()
     }
 
     /// Stop all audio streams

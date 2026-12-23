@@ -7,7 +7,7 @@ members = [
 
 # Shared workspace settings
 [workspace.package]
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 rust-version = "1.99.1"
 

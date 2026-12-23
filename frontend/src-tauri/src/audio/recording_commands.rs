@@ -102,22 +102,37 @@ fn selected_device(request: &str, suffix: &str, names: impl Iterator<Item = Stri
     fallback
 }
 
-/// Shared start-path finalize. Both start commands MUST call this so a new
-/// start path can't silently ship with a per-session flag left unreset (e.g.
-/// the mic-recovery budget already exhausted).
-fn finalize_recording_start() {
-    info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
-    IS_RECORDING.store(true, Ordering::SeqCst);
-    MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
-    reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
+struct RecordingTasks {
+    decoder: JoinHandle<()>,
+    devices: Option<JoinHandle<()>>,
+    engine: transcription::TranscriptionEngine,
 }
 
-// Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
-static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static RECORDING_TASKS: Mutex<Option<RecordingTasks>> = Mutex::new(None);
 
-// Listener ID for proper cleanup - prevents microphone from staying active after recording stops
-static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
+/// Publish the session only once both handles are owned. An immediate stop
+/// must never miss a task or unload the engine selected for a future session.
+fn finalize_recording_start<R: Runtime>(
+    app: &AppHandle<R>,
+    mut manager: RecordingManager,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<super::AudioChunk>,
+    engine: transcription::TranscriptionEngine,
+) {
+    MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst);
+    reset_speech_detected_flag();
+    let session = manager.get_state().clone();
+    let devices = manager.take_device_event_receiver().map(|events| {
+        spawn_device_event_processor(app.clone(), events, session.clone())
+    });
+    let decoder = transcription::start_transcription_task(
+        app.clone(), receiver, session, manager.transcript_writer(), engine.clone(),
+    );
+    *RECORDING_MANAGER.lock().unwrap() = Some(manager);
+    *RECORDING_TASKS.lock().unwrap() = Some(RecordingTasks { decoder, devices, engine });
+    IS_RECORDING.store(true, Ordering::SeqCst);
+    crate::aigood_suite_bridge::refresh(app);
+}
 
 const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
@@ -328,7 +343,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Validate that transcription models are available before starting recording
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    let engine = transcription::get_or_init_transcription_engine(&app).await.map_err(|validation_error| {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
@@ -340,8 +355,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
             "phase": "startup"
         }));
 
-        return Err(validation_error);
-    }
+        validation_error
+    })?;
     info!("✅ Transcription model validation passed");
 
     // Notify frontend that startup has begun (surfaces STARTING state)
@@ -403,73 +418,14 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
-    // Take the device event receiver BEFORE storing manager globally.
-    // A background task will process device events (hot-swap) without frontend polling.
-    let device_event_receiver = manager.take_device_event_receiver();
-    let session = manager.get_state().clone();
-
-    // Store the manager globally to keep it alive
-    {
-        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-        *global_manager = Some(manager);
-    }
-
-    // Spawn background device event processor (mic-disconnect fallback).
-    if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session);
-    }
-
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
-    finalize_recording_start();
-    crate::aigood_suite_bridge::refresh(&app);
+    finalize_recording_start(&app, manager, transcription_receiver, engine);
     drop(engine_lifecycle_guard);
-
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
-        "message": "Recording started successfully with parallel processing",
+        "message": "Recording started successfully",
         "devices": ["Default Microphone", "Default System Audio"],
-        "workers": 3
+        "workers": 1
     })).map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect recording state
@@ -519,7 +475,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     // Validate that transcription models are available before starting recording
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    let engine = transcription::get_or_init_transcription_engine(&app).await.map_err(|validation_error| {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
@@ -531,8 +487,8 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
             "phase": "startup"
         }));
 
-        return Err(validation_error);
-    }
+        validation_error
+    })?;
     info!("✅ Transcription model validation passed");
 
     // Notify frontend that startup has begun (surfaces STARTING state)
@@ -591,76 +547,17 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
-    // Take the device event receiver BEFORE storing manager globally.
-    // A background task will process device events (hot-swap) without frontend polling.
-    let device_event_receiver = manager.take_device_event_receiver();
-    let session = manager.get_state().clone();
-
-    // Store the manager globally to keep it alive
-    {
-        let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-        *global_manager = Some(manager);
-    }
-
-    // Spawn background device event processor (mic-disconnect fallback).
-    if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session);
-    }
-
-    // Flip recording live + reset per-session flags (speech-detected latch,
-    // mic-recovery budget). Shared with the other start path — see helper.
-    finalize_recording_start();
-    crate::aigood_suite_bridge::refresh(&app);
+    finalize_recording_start(&app, manager, transcription_receiver, engine);
     drop(engine_lifecycle_guard);
-
-    // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
-    {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        *global_task = Some(task_handle);
-    }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
-        "message": "Recording started with custom devices and parallel processing",
+        "message": "Recording started with custom devices",
         "devices": [
             mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
             system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
         ],
-        "workers": 3
+        "workers": 1
     })).map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect recording state
@@ -704,6 +601,10 @@ pub async fn stop_recording<R: Runtime>(
         global_manager.take()
     };
 
+    let tasks = RECORDING_TASKS.lock().unwrap().take();
+    if let Some(devices) = tasks.as_ref().and_then(|t| t.devices.as_ref()) {
+        devices.abort();
+    }
     let mut warnings = Vec::new();
     let stop_result = if let Some(mut manager) = manager_for_cleanup {
         // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
@@ -729,16 +630,6 @@ pub async fn stop_recording<R: Runtime>(
         }
     }
 
-    // Step 1.5: Clean up transcript listener to release microphone
-    // Unlisten transcript-update event to prevent lingering references
-    {
-        use tauri::Listener;
-        if let Some(listener_id) = TRANSCRIPT_LISTENER_ID.lock().unwrap().take() {
-            app.unlisten(listener_id);
-            info!("✅ Transcript-update listener removed");
-        }
-    }
-
     // Step 2: Signal transcription workers to finish processing ALL queued chunks
     let _ = app.emit(
         "recording-shutdown-progress",
@@ -749,13 +640,13 @@ pub async fn stop_recording<R: Runtime>(
         }),
     );
 
-    // Drain the transcription task before releasing the model.
-    let transcription_task = {
-        let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
-        global_task.take()
-    };
-
-    if let Some(mut task_handle) = transcription_task {
+    // Drain the ordered decoder and join the device processor before saving.
+    let mut session_engine = None;
+    if let Some(RecordingTasks { decoder: mut task_handle, devices, engine }) = tasks {
+        if let Some(devices) = devices {
+            let _ = devices.await;
+        }
+        session_engine = Some(engine);
         info!("⏳ Waiting for the remaining transcription chunks");
 
         // Enhanced progress monitoring during shutdown
@@ -781,9 +672,9 @@ pub async fn stop_recording<R: Runtime>(
             }
         });
 
-        // Wait up to 10 minutes for transcription completion to prevent indefinite hangs
+        // Wait up to one minute for transcription completion to prevent indefinite hangs
         match tokio::time::timeout(
-            tokio::time::Duration::from_secs(600), // 10 minutes max
+            tokio::time::Duration::from_secs(60), // bound shutdown on a stalled decoder
             &mut task_handle
         ).await {
             Ok(Ok(())) => {
@@ -794,7 +685,7 @@ pub async fn stop_recording<R: Runtime>(
                 warnings.push("转写任务异常结束，请检查末尾文字。");
             }
             Err(_) => {
-                warn!("⏱️ Transcription timeout (10 minutes) reached, continuing shutdown to prevent indefinite hang");
+                warn!("⏱️ Transcription timeout (60 seconds) reached, continuing shutdown to prevent indefinite hang");
                 warnings.push("转写等待超时，末尾文字可能不完整。");
                 task_handle.abort();
                 let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), task_handle).await;
@@ -803,6 +694,7 @@ pub async fn stop_recording<R: Runtime>(
 
         // Stop progress monitoring
         progress_task.abort();
+        let _ = progress_task.await;
     } else {
         info!("ℹ️ No transcription task found to wait for");
     }
@@ -819,81 +711,15 @@ pub async fn stop_recording<R: Runtime>(
 
     info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
 
-    // Determine which provider was used and unload the appropriate model (with timeout)
-    let config = match tokio::time::timeout(
-        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-    )
-    .await
-    {
-        Ok(Ok(Some(config))) => Some(config.provider),
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            warn!("⚠️ Failed to get transcript config: {:?}", e);
-            None
-        }
-        Err(_) => {
-            warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
-            None
+    let unload = async {
+        match session_engine {
+            Some(transcription::TranscriptionEngine::Whisper(engine)) => { engine.unload_model().await; }
+            Some(transcription::TranscriptionEngine::Parakeet(engine)) => { engine.unload_model().await; }
+            _ => {}
         }
     };
-
-    match config.as_deref() {
-        Some("parakeet") => {
-            info!("🦜 Unloading Parakeet model...");
-            let engine_clone = {
-                let engine_guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Parakeet model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("✅ Parakeet model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("⚠️ Failed to unload Parakeet model '{}'", current_model);
-                }
-            } else {
-                warn!("⚠️ No Parakeet engine found to unload model");
-            }
-        }
-        _ => {
-            // Default to Whisper
-            info!("🎤 Unloading Whisper model...");
-            let engine_clone = {
-                let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
-                    .lock()
-                    .unwrap();
-                engine_guard.as_ref().cloned()
-            };
-
-            if let Some(engine) = engine_clone {
-                let current_model = engine
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-                info!("Current Whisper model before unload: '{}'", current_model);
-
-                if engine.unload_model().await {
-                    info!("✅ Whisper model '{}' unloaded successfully", current_model);
-                } else {
-                    warn!("⚠️ Failed to unload Whisper model '{}'", current_model);
-                }
-            } else {
-                warn!("⚠️ No Whisper engine found to unload model");
-            }
-        }
+    if tokio::time::timeout(tokio::time::Duration::from_secs(5), unload).await.is_err() {
+        warn!("Model unload timed out");
     }
 
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
@@ -1424,7 +1250,7 @@ fn spawn_device_event_processor<R: Runtime>(
     app: AppHandle<R>,
     mut receiver: tokio::sync::mpsc::UnboundedReceiver<DeviceEvent>,
     session: Arc<super::RecordingState>,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         info!("[DEVICE_EVENTS] Background event processor started");
 
@@ -1443,12 +1269,9 @@ fn spawn_device_event_processor<R: Runtime>(
                     // system default input. Triggered after the device
                     // monitor's polling threshold fires.
                     if matches!(device_type, DeviceMonitorType::Microphone) {
-                        let name = device_name.clone();
-                        let app_clone = app.clone();
-                        let session = session.clone();
-                        tokio::spawn(async move {
-                            trigger_mic_fallback_to_default(app_clone, name, session).await;
-                        });
+                        trigger_mic_fallback_to_default(
+                            app.clone(), device_name.clone(), session.clone(),
+                        ).await;
                     }
                 }
                 DeviceEvent::DeviceReconnected { ref device_name, ref device_type } => {
@@ -1463,7 +1286,7 @@ fn spawn_device_event_processor<R: Runtime>(
             }
         }
         info!("[DEVICE_EVENTS] Background event processor stopped (channel closed)");
-    });
+    })
 }
 
 /// Disconnect fallback: swap the active mic to the system default input

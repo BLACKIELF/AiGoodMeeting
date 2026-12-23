@@ -136,91 +136,50 @@ impl TruePeakLimiter {
     }
 }
 
-/// Professional loudness normalizer using EBU R128 standard
-/// This is a STATEFUL normalizer that tracks cumulative loudness over time
-///
-/// EBU R128 is the broadcast industry standard for loudness normalization:
-/// - Target: -23 LUFS (Loudness Units relative to Full Scale)
-/// - Used by: Netflix, YouTube, Spotify, all professional broadcast
-/// - Perceptually accurate (not just simple RMS)
-///
+/// Speech gain tracks short RMS blocks. Quiet rooms must never train the gain up.
 pub struct LoudnessNormalizer {
-    ebur128: ebur128::EbuR128,
     limiter: TruePeakLimiter,
     gain_linear: f32,
-    loudness_buffer: Vec<f32>,
+    sample_rate: f32,
     true_peak_limit: f32,
 }
 
 impl LoudnessNormalizer {
-    /// Create a new EBU R128 loudness normalizer
-    ///
-    /// # Arguments
-    /// * `channels` - Number of audio channels (1 for mono, 2 for stereo)
-    /// * `sample_rate` - Sample rate in Hz (e.g., 48000)
     pub fn new(channels: u32, sample_rate: u32) -> Result<Self> {
-        const TRUE_PEAK_LIMIT: f64 = -1.0;
-        const ANALYZE_CHUNK_SIZE: usize = 512;
-
-        let ebur128 = ebur128::EbuR128::new(channels, sample_rate, ebur128::Mode::I | ebur128::Mode::TRUE_PEAK)
-            .map_err(|e| anyhow::anyhow!("Failed to create EBU R128 normalizer: {}", e))?;
-
-        let true_peak_limit = 10_f32.powf(TRUE_PEAK_LIMIT as f32 / 20.0);
-
+        anyhow::ensure!(sample_rate > 0 && channels > 0, "invalid audio format");
         Ok(Self {
-            ebur128,
             limiter: TruePeakLimiter::new(sample_rate),
             gain_linear: 1.0,
-            loudness_buffer: Vec::with_capacity(ANALYZE_CHUNK_SIZE),
-            true_peak_limit,
+            sample_rate: sample_rate as f32,
+            true_peak_limit: 10_f32.powf(-1.0 / 20.0),
         })
     }
 
-    /// Normalize loudness using EBU R128 standard with true peak limiting
-    ///
-    /// This maintains cumulative loudness measurements across all processed audio,
-    /// resulting in consistent normalization that sounds natural.
-    ///
-    /// Target: -23 LUFS (professional broadcast standard for speech/dialog)
-    /// Applies sample-by-sample with 10ms lookahead limiter to prevent clipping
     pub fn normalize_loudness(&mut self, samples: &[f32]) -> Vec<f32> {
-        if samples.is_empty() {
-            return Vec::new();
-        }
-
-        const TARGET_LUFS: f64 = -23.0;
-        const ANALYZE_CHUNK_SIZE: usize = 512;
-
-        let mut normalized_samples = Vec::with_capacity(samples.len());
-
-        for &sample in samples {
-            // Accumulate samples for loudness analysis
-            self.loudness_buffer.push(sample);
-
-            // Analyze loudness every 512 samples
-            if self.loudness_buffer.len() >= ANALYZE_CHUNK_SIZE {
-                if let Err(e) = self.ebur128.add_frames_f32(&self.loudness_buffer) {
-                    warn!("Failed to add frames to EBU R128: {}", e);
-                } else {
-                    // Update gain based on cumulative loudness
-                    if let Ok(current_lufs) = self.ebur128.loudness_global() {
-                        if current_lufs.is_finite() && current_lufs < 0.0 {
-                            let gain_db = TARGET_LUFS - current_lufs;
-                            self.gain_linear = 10_f32.powf(gain_db as f32 / 20.0);
-                        }
-                    }
-                }
-                self.loudness_buffer.clear();
+        let mut out = Vec::with_capacity(samples.len());
+        for block in samples.chunks((self.sample_rate as usize / 100).max(1)) {
+            let rms = (block.iter().map(|x| x * x).sum::<f32>() / block.len() as f32).sqrt();
+            let gated = rms < 10_f32.powf(-50.0 / 20.0);
+            let target = if gated {
+                1.0
+            } else {
+                let db = (-23.0 - 20.0 * rms.log10()).clamp(-6.0, 18.0);
+                10_f32.powf(db / 20.0)
+            };
+            // 4 ms attack, 350 ms release, 1 s decay to unity in silence.
+            let tau = if gated { 1.0 } else if target < self.gain_linear { 0.004 } else { 0.35 };
+            let slew = 1.0 - (-1.0 / (self.sample_rate * tau)).exp();
+            // Look ahead across the block for a loud onset after quiet speech.
+            // Reduce the whole waveform together instead of flattening individual peaks.
+            let peak = block.iter().map(|x| x.abs()).fold(0.0, f32::max);
+            let ceiling = (self.true_peak_limit / peak.max(1e-8)).max(10_f32.powf(-6.0 / 20.0));
+            for &sample in block {
+                self.gain_linear += (target - self.gain_linear) * slew;
+                self.gain_linear = self.gain_linear.min(ceiling);
+                out.push(self.limiter.process(sample * self.gain_linear, self.true_peak_limit));
             }
-
-            // Apply gain and true peak limiting
-            let amplified = sample * self.gain_linear;
-            let limited = self.limiter.process(amplified, self.true_peak_limit);
-
-            normalized_samples.push(limited);
         }
-
-        normalized_samples
+        out
     }
 }
 
@@ -735,4 +694,49 @@ pub fn write_transcript_json_to_file(
     std::fs::write(&file_path, json_string)?;
 
     Ok(file_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod gain_tests {
+    use super::*;
+
+    fn tone(db: f32) -> Vec<f32> {
+        let peak = 10_f32.powf(db / 20.0) * std::f32::consts::SQRT_2;
+        (0..96000).map(|i| peak * (i as f32 * std::f32::consts::TAU / 120.0).sin()).collect()
+    }
+
+    #[test]
+    fn gate_never_boosts_room_tone_or_silence() {
+        let mut agc = LoudnessNormalizer::new(1, 48000).unwrap();
+        for input in [vec![0.; 48000], tone(-65.)] {
+            let output = agc.normalize_loudness(&input);
+            assert!(agc.gain_linear <= 1.5);
+            assert!(output.iter().all(|s| s.abs() < 0.0012));
+        }
+    }
+
+    #[test]
+    fn quiet_voice_lift_and_release() {
+        let mut agc = LoudnessNormalizer::new(1, 48000).unwrap();
+        let output = agc.normalize_loudness(&tone(-38.));
+        assert!((4.0..=7.944).contains(&agc.gain_linear));
+        assert!(output[48000..].iter().any(|s| s.abs() > 0.08));
+        agc.normalize_loudness(&tone(-48.));
+        assert!(agc.gain_linear <= 10_f32.powf(18.0/20.0));
+        agc.normalize_loudness(&vec![0.; 192000]);
+        assert!(agc.gain_linear < 1.2);
+    }
+
+    #[test]
+    fn loud_onset_retains_sine_shape_after_quiet_voice() {
+        let mut agc = LoudnessNormalizer::new(1, 48000).unwrap();
+        agc.normalize_loudness(&tone(-38.));
+        let output = agc.normalize_loudness(&tone(-3.1));
+        assert!(output.iter().all(|s| s.abs() <= 0.892));
+        let stable = &output[48000..];
+        let peak = stable.iter().map(|v| v.abs()).fold(0.0, f32::max);
+        let rms = (stable.iter().map(|v| v*v).sum::<f32>() / stable.len() as f32).sqrt();
+        assert!((1.40..1.43).contains(&(peak/rms)));
+        assert!(agc.gain_linear >= 10_f32.powf(-6.0/20.0));
+    }
 }

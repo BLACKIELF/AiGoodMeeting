@@ -1,14 +1,17 @@
 // audio/transcription/worker.rs
 //
-// Parallel transcription worker pool and chunk processing logic.
+// Serial live transcription with independently polled diagnostics.
 
+use super::diagnostics::Diagnostics;
 use super::engine::TranscriptionEngine;
-use super::provider::TranscriptionError;
+use super::provider::{TranscriptResult, TranscriptionError};
+use crate::audio::recording_saver::{TranscriptSegment, TranscriptWriter};
 use crate::audio::AudioChunk;
-use log::{error, info, warn};
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
 
 // Sequence counter for transcript updates
@@ -20,7 +23,10 @@ static SPEECH_DETECTED_EMITTED: AtomicBool = AtomicBool::new(false);
 /// Reset the speech detected flag for a new recording session
 pub fn reset_speech_detected_flag() {
     SPEECH_DETECTED_EMITTED.store(false, Ordering::SeqCst);
-    info!("🔍 SPEECH_DETECTED_EMITTED reset to: {}", SPEECH_DETECTED_EMITTED.load(Ordering::SeqCst));
+    info!(
+        "🔍 SPEECH_DETECTED_EMITTED reset to: {}",
+        SPEECH_DETECTED_EMITTED.load(Ordering::SeqCst)
+    );
 }
 
 /// Returns true if the transcript text is non-trivial and should be emitted.
@@ -41,533 +47,276 @@ pub struct TranscriptUpdate {
     // NEW: Recording-relative timestamps for playback sync
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
-    pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    pub duration: f64,         // Segment duration in seconds (e.g., 3.3)
 }
 
-// NOTE: get_transcript_history and get_recording_meeting_name functions
-// have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
+/// Owned by one ordered recording task. Batch jobs never share live context.
+#[derive(Default)]
+struct RollingPrompt {
+    tail: String,
+    last_end: Option<f64>,
+    non_chinese: bool,
+    language: Option<String>,
+}
 
-/// Optimized parallel transcription task ensuring ZERO chunk loss
-pub fn start_transcription_task<R: Runtime>(
+impl RollingPrompt {
+    fn prepare(&mut self, start: f64, language: &str) -> Option<String> {
+        if self.last_end.is_some_and(|end| start - end > 12.)
+            || self.language.as_deref() != Some(language)
+        {
+            *self = Self {
+                language: Some(language.into()),
+                ..Self::default()
+            };
+        }
+        // The application shell is zh-CN. Keep auto language detection enabled.
+        match language {
+            "zh" => Some(format!(
+                "{}{}",
+                crate::whisper_engine::CHINESE_PROMPT,
+                self.tail
+            )),
+            "auto" if !self.non_chinese => Some(format!(
+                "{}{}",
+                crate::whisper_engine::CHINESE_PROMPT,
+                self.tail
+            )),
+            _ if !self.tail.is_empty() => Some(self.tail.clone()),
+            _ => None,
+        }
+    }
+
+    fn accept(&mut self, text: &str, end: f64) {
+        let clean = text.trim().replace(char::is_control, " ");
+        if clean.chars().any(char::is_alphabetic)
+            && !clean.chars().any(|c| ('一'..='鿿').contains(&c))
+        {
+            self.non_chinese = true;
+        }
+        if !self.tail.is_empty() {
+            self.tail.push(' ');
+        }
+        self.tail.push_str(&clean);
+        self.tail = self
+            .tail
+            .chars()
+            .rev()
+            .take(80)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        self.last_end = Some(end);
+    }
+}
+
+fn click(samples: usize, rms: f32) -> bool {
+    samples < 2400 && rms < 0.008
+}
+
+fn retry_empty(samples: usize, rms: f32, empty: bool, rejected: bool) -> bool {
+    empty && !rejected && samples >= 7200 && rms >= 0.015
+}
+
+/// One consumer preserves order. The timer continues polling meters while a
+/// decoder is running. Dropping the task drops the pending inference future.
+pub(crate) fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
-    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+    session: Arc<crate::audio::recording_state::RecordingState>,
+    writer: TranscriptWriter,
+    engine: TranscriptionEngine,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        info!("🚀 Starting optimized parallel transcription task - guaranteeing zero chunk loss");
-
-        // Initialize transcription engine (Whisper or Parakeet based on config)
-        let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await {
-            Ok(engine) => engine,
-            Err(e) => {
-                error!("Failed to initialize transcription engine: {}", e);
-                let _ = app.emit("transcription-error", serde_json::json!({
-                    "error": e,
-                    "userMessage": "Recording failed: Unable to initialize speech recognition. Please check your model settings.",
-                    "actionable": true,
-                    "phase": "active"
-                }));
-                return;
+        let mut stats = Diagnostics::default();
+        stats.model = engine.get_current_model().await.unwrap_or_default();
+        stats.engine = match &engine {
+            TranscriptionEngine::Whisper(_) => "localWhisper",
+            TranscriptionEngine::Parakeet(_) => "parakeet",
+            TranscriptionEngine::Provider(p) => p.provider_name(),
+        }
+        .into();
+        stats.acceleration = if matches!(engine, TranscriptionEngine::Whisper(_)) {
+            use crate::whisper_engine::WhisperCompiledBackend as Backend;
+            match Backend::current() {
+                Backend::Metal => "Metal GPU",
+                Backend::Cpu => "CPU",
+                Backend::Cuda => "CUDA GPU",
+                Backend::HipBlas => "HIP GPU",
+                Backend::Vulkan => "Vulkan GPU",
             }
+        } else {
+            "CPU"
         };
-
-        // Create parallel workers for faster processing while preserving ALL chunks
-        const NUM_WORKERS: usize = 1; // Serial processing ensures transcripts emit in chronological order
-        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
-        let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
-
-        // Track completion: AtomicU64 for chunks queued, AtomicU64 for chunks completed
-        let chunks_queued = Arc::new(AtomicU64::new(0));
-        let chunks_completed = Arc::new(AtomicU64::new(0));
-        let input_finished = Arc::new(AtomicBool::new(false));
-
-        info!("📊 Starting {} transcription worker{} (serial mode for ordered emission)", NUM_WORKERS, if NUM_WORKERS == 1 { "" } else { "s" });
-
-        // Spawn worker tasks
-        let mut worker_handles = Vec::new();
-        for worker_id in 0..NUM_WORKERS {
-            let engine_clone = match &transcription_engine {
-                TranscriptionEngine::Whisper(e) => TranscriptionEngine::Whisper(e.clone()),
-                TranscriptionEngine::Parakeet(e) => TranscriptionEngine::Parakeet(e.clone()),
-                TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
-            };
-            let app_clone = app.clone();
-            let work_receiver_clone = work_receiver.clone();
-            let chunks_completed_clone = chunks_completed.clone();
-            let input_finished_clone = input_finished.clone();
-            let chunks_queued_clone = chunks_queued.clone();
-
-            let worker_handle = tokio::spawn(async move {
-                info!("👷 Worker {} started", worker_id);
-
-                // PRE-VALIDATE model state to avoid repeated async calls per chunk
-                let initial_model_loaded = engine_clone.is_model_loaded().await;
-                let current_model = engine_clone
-                    .get_current_model()
-                    .await
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                let engine_name = engine_clone.provider_name();
-
-                if initial_model_loaded {
-                    info!(
-                        "✅ Worker {} pre-validation: {} model '{}' is loaded and ready",
-                        worker_id, engine_name, current_model
-                    );
-                } else {
-                    warn!("⚠️ Worker {} pre-validation: {} model not loaded - chunks may be skipped", worker_id, engine_name);
+        let mut prompt = RollingPrompt::default();
+        let mut ticks = tokio::time::interval(Duration::from_millis(500));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let chunk = tokio::select! {
+                _ = ticks.tick() => {
+                    stats.emit(&app, &session, receiver.len(), true);
+                    continue;
                 }
-
+                chunk = receiver.recv() => match chunk { Some(c) => c, None => break }
+            };
+            let start = chunk.timestamp;
+            let duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
+            let began = Instant::now();
+            let mut retried = false;
+            stats.busy = true;
+            stats.emit(&app, &session, receiver.len(), false);
+            let result = {
+                let work = transcribe_chunk(&engine, chunk, &mut prompt, &mut retried);
+                tokio::pin!(work);
                 loop {
-                    // Try to get a chunk to process
-                    let chunk = {
-                        let mut receiver = work_receiver_clone.lock().await;
-                        receiver.recv().await
-                    };
-
-                    match chunk {
-                        Some(chunk) => {
-                            // PERFORMANCE OPTIMIZATION: Reduce logging in hot path
-                            // Only log every 10th chunk per worker to reduce I/O overhead
-                            let should_log_this_chunk = chunk.chunk_id % 10 == 0;
-
-                            if should_log_this_chunk {
-                                info!(
-                                    "👷 Worker {} processing chunk {} with {} samples",
-                                    worker_id,
-                                    chunk.chunk_id,
-                                    chunk.data.len()
-                                );
-                            }
-
-                            // Check if model is still loaded before processing
-                            if !engine_clone.is_model_loaded().await {
-                                warn!("⚠️ Worker {}: Model unloaded, but continuing to preserve chunk {}", worker_id, chunk.chunk_id);
-                                // Still count as completed even if we can't process
-                                chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
-                                continue;
-                            }
-
-                            let chunk_timestamp = chunk.timestamp;
-                            let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
-
-                            // Transcribe with provider-agnostic approach
-                            match transcribe_chunk_with_provider(
-                                &engine_clone,
-                                chunk,
-                                &app_clone,
-                            )
-                            .await
-                            {
-                                Ok((transcript, confidence_opt, is_partial)) => {
-                                    let confidence_str = match confidence_opt {
-                                        Some(c) => format!("{:.2}", c),
-                                        None => "N/A".to_string(),
-                                    };
-
-                                    info!("🔍 Worker {} transcription result: text='{}', confidence={}, partial={}",
-                worker_id, transcript, confidence_str, is_partial);
-
-                                    if should_emit_transcript(&transcript) {
-                                        // PERFORMANCE: Only log transcription results, not every processing step
-                                        info!("✅ Worker {} transcribed: {} (confidence: {}, partial: {})",
-                                              worker_id, transcript, confidence_str, is_partial);
-
-                                        // Emit speech-detected event for frontend UX (only on first detection per session)
-                                        // This is lightweight and provides better user feedback
-                                        let current_flag = SPEECH_DETECTED_EMITTED.load(Ordering::SeqCst);
-                                        info!("🔍 Checking speech-detected flag: current={}, will_emit={}", current_flag, !current_flag);
-
-                                        if !current_flag {
-                                            SPEECH_DETECTED_EMITTED.store(true, Ordering::SeqCst);
-                                            match app_clone.emit("speech-detected", serde_json::json!({
-                                                "message": "Speech activity detected"
-                                            })) {
-                                                Ok(_) => info!("🎤 ✅ First speech detected - successfully emitted speech-detected event"),
-                                                Err(e) => error!("🎤 ❌ Failed to emit speech-detected event: {}", e),
-                                            }
-                                        } else {
-                                            info!("🔍 Speech already detected in this session, not re-emitting");
-                                        }
-
-                                        // Generate sequence ID and calculate timestamps FIRST
-                                        let sequence_id = SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                        let audio_start_time = chunk_timestamp; // Already in seconds from recording start
-                                        let audio_end_time = chunk_timestamp + chunk_duration;
-
-                                        // Save structured transcript segment to recording manager (only final results)
-                                        // Save ALL segments (partial and final) to ensure complete JSON
-                                        // Create structured segment with full timestamp data
-                                        // NOTE: This is now handled via the transcript-update event emission below
-                                        // The recording_commands module listens to these events and saves them
-                                        // This decouples the transcription worker from direct RECORDING_MANAGER access
-
-                                        // Emit transcript update with NEW recording-relative timestamps
-
-                                        let update = TranscriptUpdate {
-                                            text: transcript,
-                                            timestamp: format_current_timestamp(), // Wall-clock for reference
-                                            source: "Audio".to_string(),
-                                            sequence_id,
-                                            chunk_start_time: chunk_timestamp, // Legacy compatibility
-                                            is_partial,
-                                            confidence: confidence_opt.unwrap_or(0.85), // Default for providers without confidence
-                                            // NEW: Recording-relative timestamps for sync
-                                            audio_start_time,
-                                            audio_end_time,
-                                            duration: chunk_duration,
-                                        };
-
-                                        if let Err(e) = app_clone.emit("transcript-update", &update)
-                                        {
-                                            error!(
-                                                "Worker {}: Failed to emit transcript update: {}",
-                                                worker_id, e
-                                            );
-                                        }
-                                        // PERFORMANCE: Removed verbose logging of every emission
-                                    }
-                                }
-                                Err(e) => {
-                                    // Improved error handling with specific cases
-                                    match e {
-                                        TranscriptionError::AudioTooShort { .. } => {
-                                            // Skip silently, this is expected for very short chunks
-                                            info!("Worker {}: {}", worker_id, e);
-                                            chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
-                                            continue;
-                                        }
-                                        TranscriptionError::ModelNotLoaded => {
-                                            warn!("Worker {}: Model unloaded during transcription", worker_id);
-                                            chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
-                                            continue;
-                                        }
-                                        _ => {
-                                            warn!("Worker {}: Transcription failed: {}", worker_id, e);
-                                            let _ = app_clone.emit("transcription-warning", e.to_string());
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Mark chunk as completed
-                            let completed =
-                                chunks_completed_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                            let queued = chunks_queued_clone.load(Ordering::SeqCst);
-
-                            // PERFORMANCE: Only log progress every 5th chunk to reduce I/O overhead
-                            if completed.is_multiple_of(5) || should_log_this_chunk {
-                                info!(
-                                    "Worker {}: Progress {}/{} chunks ({:.1}%)",
-                                    worker_id,
-                                    completed,
-                                    queued,
-                                    (completed as f64 / queued.max(1) as f64 * 100.0)
-                                );
-                            }
-
-                            // Emit progress event for frontend
-                            let progress_percentage = if queued > 0 {
-                                (completed as f64 / queued as f64 * 100.0) as u32
-                            } else {
-                                100
-                            };
-
-                            let _ = app_clone.emit("transcription-progress", serde_json::json!({
-                                "worker_id": worker_id,
-                                "chunks_completed": completed,
-                                "chunks_queued": queued,
-                                "progress_percentage": progress_percentage,
-                                "message": format!("Worker {} processing... ({}/{})", worker_id, completed, queued)
-                            }));
-                        }
-                        None => {
-                            // No more chunks available
-                            if input_finished_clone.load(Ordering::SeqCst) {
-                                // Double-check that all queued chunks are actually completed
-                                let final_queued = chunks_queued_clone.load(Ordering::SeqCst);
-                                let final_completed = chunks_completed_clone.load(Ordering::SeqCst);
-
-                                if final_completed >= final_queued {
-                                    info!(
-                                        "👷 Worker {} finishing - all {}/{} chunks processed",
-                                        worker_id, final_completed, final_queued
-                                    );
-                                    break;
-                                } else {
-                                    warn!("👷 Worker {} detected potential chunk loss: {}/{} completed, waiting...", worker_id, final_completed, final_queued);
-                                    // AGGRESSIVE POLLING: Reduced from 50ms to 5ms for faster chunk detection during shutdown
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
-                                }
-                            } else {
-                                // AGGRESSIVE POLLING: Reduced from 10ms to 1ms for faster response during shutdown
-                                tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
-                            }
-                        }
+                    tokio::select! {
+                        result = &mut work => break result,
+                        _ = ticks.tick() => stats.emit(&app, &session, receiver.len(), true),
                     }
                 }
-
-                info!("👷 Worker {} completed", worker_id);
-            });
-
-            worker_handles.push(worker_handle);
+            };
+            stats.segments_retried += u64::from(retried);
+            let reason = match result {
+                Ok((result, _)) if should_emit_transcript(&result.text) => {
+                    if !SPEECH_DETECTED_EMITTED.swap(true, Ordering::SeqCst) {
+                        let _ = app.emit(
+                            "speech-detected",
+                            serde_json::json!({"message":"Speech activity detected"}),
+                        );
+                    }
+                    let update = TranscriptUpdate {
+                        text: result.text.trim().to_owned(),
+                        timestamp: format_current_timestamp(),
+                        source: "Audio".into(),
+                        sequence_id: SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst),
+                        chunk_start_time: start,
+                        is_partial: result.is_partial,
+                        confidence: result.confidence.unwrap_or(0.85),
+                        audio_start_time: start,
+                        audio_end_time: start + duration,
+                        duration,
+                    };
+                    let emitted = app.emit("transcript-update", &update);
+                    let writer = writer.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        writer.add_transcript_segment(TranscriptSegment {
+                            id: format!("seg_{}", update.sequence_id),
+                            text: update.text,
+                            audio_start_time: update.audio_start_time,
+                            audio_end_time: update.audio_end_time,
+                            duration: update.duration,
+                            display_time: update.timestamp,
+                            confidence: update.confidence,
+                            sequence_id: update.sequence_id,
+                        });
+                    })
+                    .await;
+                    if let Err(error) = saved {
+                        warn!("Transcript persistence task failed: {error}");
+                    }
+                    emitted.err().map(|_| "文字发送失败")
+                }
+                Ok((_, rejected)) => Some(if rejected {
+                    "过滤重复或片尾字幕"
+                } else {
+                    "未识别到文字"
+                }),
+                Err(TranscriptionError::AudioTooShort { .. }) => Some("极短低能量杂音"),
+                Err(error) => {
+                    warn!("Transcription failed: {error}");
+                    let _ = app.emit("transcription-warning", error.to_string());
+                    let _ = app.emit("transcription-error", serde_json::json!({
+                        "error": error.to_string(), "userMessage": "此段转写失败，请检查本地模型。",
+                        "actionable": false, "phase": "active"
+                    }));
+                    Some("转写失败")
+                }
+            };
+            stats.record(began.elapsed(), reason);
+            stats.emit(&app, &session, receiver.len(), false);
+            let completed = stats.segments_empty + stats.segments_emitted;
+            let queued = completed + receiver.len() as u64;
+            let _ = app.emit("transcription-progress", serde_json::json!({
+                "worker_id": 0, "chunks_completed": completed, "chunks_queued": queued,
+                "progress_percentage": completed * 100 / queued, "message": format!("转写 {completed}/{queued}")
+            }));
         }
-
-        // Main dispatcher: receive chunks and distribute to workers
-        let mut receiver = transcription_receiver;
-        while let Some(chunk) = receiver.recv().await {
-            let queued = chunks_queued.fetch_add(1, Ordering::SeqCst) + 1;
-            info!(
-                "📥 Dispatching chunk {} to workers (total queued: {})",
-                chunk.chunk_id, queued
-            );
-
-            if work_sender.send(chunk).is_err() {
-                error!("❌ Failed to send chunk to workers - this should not happen!");
-                break;
-            }
-        }
-
-        // Signal that input is finished
-        input_finished.store(true, Ordering::SeqCst);
-        drop(work_sender); // Close the channel to signal workers
-
-        let total_chunks_queued = chunks_queued.load(Ordering::SeqCst);
-        info!("📭 Input finished with {} total chunks queued. Waiting for all {} workers to complete...",
-              total_chunks_queued, NUM_WORKERS);
-
-        // Emit final chunk count to frontend
         let _ = app.emit("transcription-queue-complete", serde_json::json!({
-            "total_chunks": total_chunks_queued,
-            "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
+            "total_chunks": stats.segments_empty + stats.segments_emitted, "message": "转写队列已处理完毕"
         }));
-
-        // Wait for all workers to complete
-        for (worker_id, handle) in worker_handles.into_iter().enumerate() {
-            if let Err(e) = handle.await {
-                error!("❌ Worker {} panicked: {:?}", worker_id, e);
-            } else {
-                info!("✅ Worker {} completed successfully", worker_id);
-            }
-        }
-
-        // Final verification with retry logic to catch any stragglers
-        let mut verification_attempts = 0;
-        const MAX_VERIFICATION_ATTEMPTS: u32 = 10;
-
-        loop {
-            let final_queued = chunks_queued.load(Ordering::SeqCst);
-            let final_completed = chunks_completed.load(Ordering::SeqCst);
-
-            if final_queued == final_completed {
-                info!(
-                    "🎉 ALL {} chunks processed successfully - ZERO chunks lost!",
-                    final_completed
-                );
-                break;
-            } else if verification_attempts < MAX_VERIFICATION_ATTEMPTS {
-                verification_attempts += 1;
-                warn!("⚠️ Chunk count mismatch (attempt {}): {} queued, {} completed - waiting for stragglers...",
-                     verification_attempts, final_queued, final_completed);
-
-                // Wait a bit for any remaining chunks to be processed
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            } else {
-                error!(
-                    "❌ CRITICAL: After {} attempts, chunk loss detected: {} queued, {} completed",
-                    MAX_VERIFICATION_ATTEMPTS, final_queued, final_completed
-                );
-
-                // Emit critical error event
-                let _ = app.emit(
-                    "transcript-chunk-loss-detected",
-                    serde_json::json!({
-                        "chunks_queued": final_queued,
-                        "chunks_completed": final_completed,
-                        "chunks_lost": final_queued - final_completed,
-                        "message": "Some transcript chunks may have been lost during shutdown"
-                    }),
-                );
-                break;
-            }
-        }
-
-        info!("✅ Parallel transcription task completed - all workers finished, ready for model unload");
     })
 }
 
-/// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
-/// Returns: (text, confidence Option, is_partial)
-async fn transcribe_chunk_with_provider<R: Runtime>(
+async fn transcribe_chunk(
     engine: &TranscriptionEngine,
     chunk: AudioChunk,
-    app: &AppHandle<R>,
-) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
-    // Convert to 16kHz mono for transcription
-    let transcription_data = if chunk.sample_rate != 16000 {
-        crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
-    } else {
+    prompt: &mut RollingPrompt,
+    retried: &mut bool,
+) -> Result<(TranscriptResult, bool), TranscriptionError> {
+    let audio = if chunk.sample_rate == 16000 {
         chunk.data
+    } else {
+        crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
     };
-
-    // Skip VAD processing here since the pipeline already extracted speech using VAD
-    let speech_samples = transcription_data;
-
-    // Check for empty samples - improved error handling
-    if speech_samples.is_empty() {
-        warn!(
-            "Audio chunk {} is empty, skipping transcription",
-            chunk.chunk_id
-        );
+    let n = audio.len();
+    let rms = (audio.iter().map(|s| s * s).sum::<f32>() / n.max(1) as f32).sqrt();
+    if click(n, rms) {
         return Err(TranscriptionError::AudioTooShort {
-            samples: 0,
-            minimum: 1600, // 100ms at 16kHz
+            samples: n,
+            minimum: 2400,
         });
     }
-
-    // Calculate energy for logging/monitoring only
-    let energy: f32 =
-        speech_samples.iter().map(|&x| x * x).sum::<f32>() / speech_samples.len() as f32;
-    info!(
-        "Processing speech audio chunk {} with {} samples (energy: {:.6})",
-        chunk.chunk_id,
-        speech_samples.len(),
-        energy
-    );
-
-    // Transcribe using the appropriate engine (with improved error handling)
+    let language = crate::get_language_preference_internal();
+    let failure = |e: anyhow::Error| TranscriptionError::EngineFailed(e.to_string());
     match engine {
-        TranscriptionEngine::Whisper(whisper_engine) => {
-            // Get language preference from global state
-            let language = crate::get_language_preference_internal();
-
-            match whisper_engine
-                .transcribe_audio_with_confidence(speech_samples, language)
+        TranscriptionEngine::Whisper(whisper) => {
+            let seed = prompt.prepare(chunk.timestamp, language.as_deref().unwrap_or("auto"));
+            let mut decoded = whisper
+                .decode(audio.clone(), language.clone(), seed.clone(), false)
                 .await
-            {
-                Ok((text, confidence, is_partial)) => {
-                    let cleaned_text = text.trim().to_string();
-                    if cleaned_text.is_empty() {
-                        return Ok((String::new(), Some(confidence), is_partial));
-                    }
-
-                    info!(
-                        "Whisper transcription complete for chunk {}: '{}' (confidence: {:.2}, partial: {})",
-                        chunk.chunk_id, cleaned_text, confidence, is_partial
-                    );
-
-                    Ok((cleaned_text, Some(confidence), is_partial))
-                }
-                Err(e) => {
-                    error!(
-                        "Whisper transcription failed for chunk {}: {}",
-                        chunk.chunk_id, e
-                    );
-
-                    let transcription_error = TranscriptionError::EngineFailed(e.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-
-                    Err(transcription_error)
-                }
+                .map_err(failure)?;
+            if retry_empty(n, rms, decoded.text.is_empty(), decoded.rejected) {
+                *retried = true;
+                info!(
+                    "Retrying empty Whisper segment {} ({n} samples, rms={rms:.3})",
+                    chunk.chunk_id
+                );
+                decoded = whisper
+                    .decode(audio, language, seed, true)
+                    .await
+                    .map_err(failure)?;
             }
+            if decoded.rejected {
+                *prompt = RollingPrompt::default();
+            } else if should_emit_transcript(&decoded.text) {
+                prompt.accept(&decoded.text, chunk.timestamp + n as f64 / 16000.);
+            }
+            Ok((
+                TranscriptResult {
+                    text: decoded.text,
+                    confidence: Some(decoded.confidence),
+                    is_partial: false,
+                },
+                decoded.rejected,
+            ))
         }
-        TranscriptionEngine::Parakeet(parakeet_engine) => {
-            match parakeet_engine.transcribe_audio(speech_samples).await {
-                Ok(text) => {
-                    let cleaned_text = text.trim().to_string();
-                    if cleaned_text.is_empty() {
-                        return Ok((String::new(), None, false));
-                    }
-
-                    info!(
-                        "Parakeet transcription complete for chunk {}: '{}'",
-                        chunk.chunk_id, cleaned_text
-                    );
-
-                    // Parakeet doesn't provide confidence or partial results
-                    Ok((cleaned_text, None, false))
-                }
-                Err(e) => {
-                    error!(
-                        "Parakeet transcription failed for chunk {}: {}",
-                        chunk.chunk_id, e
-                    );
-
-                    let transcription_error = TranscriptionError::EngineFailed(e.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-
-                    Err(transcription_error)
-                }
-            }
+        TranscriptionEngine::Parakeet(parakeet) => {
+            let text = parakeet.transcribe_audio(audio).await.map_err(failure)?;
+            Ok((
+                TranscriptResult {
+                    text,
+                    confidence: None,
+                    is_partial: false,
+                },
+                false,
+            ))
         }
         TranscriptionEngine::Provider(provider) => {
-            // NEW: Trait-based provider (clean, unified interface)
-            let language = crate::get_language_preference_internal();
-
-            match provider.transcribe(speech_samples, language).await {
-                Ok(result) => {
-                    let cleaned_text = result.text.trim().to_string();
-                    if cleaned_text.is_empty() {
-                        return Ok((String::new(), result.confidence, result.is_partial));
-                    }
-
-                    let confidence_str = match result.confidence {
-                        Some(c) => format!("confidence: {:.2}", c),
-                        None => "no confidence".to_string(),
-                    };
-
-                    info!(
-                        "{} transcription complete for chunk {}: '{}' ({}, partial: {})",
-                        provider.provider_name(),
-                        chunk.chunk_id,
-                        cleaned_text,
-                        confidence_str,
-                        result.is_partial
-                    );
-
-                    Ok((cleaned_text, result.confidence, result.is_partial))
-                }
-                Err(e) => {
-                    error!(
-                        "{} transcription failed for chunk {}: {}",
-                        provider.provider_name(),
-                        chunk.chunk_id,
-                        e
-                    );
-
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": e.to_string(),
-                            "userMessage": format!("Transcription failed: {}", e),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-
-                    Err(e)
-                }
-            }
+            Ok((provider.transcribe(audio, language).await?, false))
         }
     }
 }
 
-/// Format current timestamp (wall-clock time)
 fn format_current_timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -588,21 +337,53 @@ fn format_recording_time(seconds: f64) -> String {
     let secs = total_seconds % 60;
 
     format!("[{:02}:{:02}]", minutes, secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_short_acknowledgements() {
+        assert!(should_emit_transcript("Yes"));
+        assert!(should_emit_transcript("ok"));
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn keeps_short_acknowledgements() {
-            assert!(should_emit_transcript("Yes"));
-            assert!(should_emit_transcript("ok"));
-        }
-
-        #[test]
-        fn drops_empty_and_whitespace_only() {
-            assert!(!should_emit_transcript(""));
-            assert!(!should_emit_transcript("   "));
-        }
+    #[test]
+    fn drops_empty_and_whitespace_only() {
+        assert!(!should_emit_transcript(""));
+        assert!(!should_emit_transcript("   "));
     }
+
+    #[test]
+    fn rolling_prompt_is_bounded_and_language_aware() {
+        let mut p = RollingPrompt::default();
+        let seed = crate::whisper_engine::CHINESE_PROMPT;
+        assert_eq!(p.prepare(0., "auto").as_deref(), Some(seed));
+        p.accept(&"会议".repeat(60), 3.);
+        assert_eq!(p.tail.chars().count(), 80);
+        assert!(p.prepare(4., "auto").unwrap().starts_with(seed));
+        p.accept("Thanks for joining", 6.);
+        assert!(!p.prepare(7., "auto").unwrap().contains(seed));
+        assert_eq!(p.prepare(18.1, "auto").as_deref(), Some(seed));
+        assert_eq!(p.prepare(19., "en"), None);
+        assert_eq!(p.prepare(20., "zh").as_deref(), Some(seed));
+        assert!(RollingPrompt::default().tail.is_empty());
+    }
+
+    #[test]
+    fn retry_requires_clear_voice_and_an_unfiltered_empty_pass() {
+        assert!(retry_empty(7200, 0.015, true, false));
+        assert!(!retry_empty(7199, 0.015, true, false));
+        assert!(!retry_empty(7200, 0.014, true, false));
+        assert!(!retry_empty(7200, 0.015, false, false));
+        assert!(!retry_empty(7200, 0.015, true, true));
+    }
+
+    #[test]
+    fn tiny_click_gate_is_conjunctive() {
+        assert!(click(2399, 0.007));
+        assert!(!click(2400, 0.001));
+        assert!(!click(1000, 0.008));
+    }
+}

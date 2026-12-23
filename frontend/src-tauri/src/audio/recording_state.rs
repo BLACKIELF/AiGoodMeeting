@@ -104,6 +104,7 @@ pub struct RecordingState {
     system_device: Mutex<Option<Arc<AudioDevice>>>,
 
     // Audio pipeline
+    pub(crate) input_levels: Mutex<super::transcription::diagnostics::InputLevels>,
     audio_sender: Mutex<Option<mpsc::UnboundedSender<AudioChunk>>>,
 
     // Memory optimization
@@ -132,6 +133,7 @@ impl RecordingState {
             is_paused: AtomicBool::new(false),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
+            input_levels: Mutex::default(),
             audio_sender: Mutex::new(None),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),
@@ -394,6 +396,7 @@ impl Default for RecordingState {
             is_paused: AtomicBool::new(false),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
+            input_levels: Mutex::default(),
             audio_sender: Mutex::new(None),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),

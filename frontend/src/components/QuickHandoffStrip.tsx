@@ -52,6 +52,7 @@ export function QuickHandoffStrip({
   const [feishuStatus, setFeishuStatus] = useState<FeishuStatusResponse | null>(null);
   const [chats, setChats] = useState<FeishuChatItem[]>([]);
   const [checking, setChecking] = useState(false);
+  const [desktopReady, setDesktopReady] = useState(false);
   const [showFeishuGuide, setShowFeishuGuide] = useState(false);
   const [showInstallPanel, setShowInstallPanel] = useState(false);
 
@@ -94,6 +95,7 @@ export function QuickHandoffStrip({
   }, []);
 
   useEffect(() => {
+    setDesktopReady(isTauriRuntime());
     setPlan(loadAutoHandoffPlan());
     void refreshEnv();
     if (typeof window === 'undefined') return;
@@ -155,8 +157,8 @@ export function QuickHandoffStrip({
     return mode === 'arm' ? `完成后自动：${parts.join(' → ')}` : parts.join(' → ');
   }, [mode, plan, readyAgents, selectedReadyCount]);
 
-  // Do not render empty clutter in non-Tauri unit test harnesses
-  if (!isTauriRuntime() && agents.length === 0) {
+  // Match the static HTML until hydration has attached the desktop bridge.
+  if (!desktopReady && agents.length === 0) {
     return null;
   }
 

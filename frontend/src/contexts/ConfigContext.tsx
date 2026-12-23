@@ -6,6 +6,8 @@ import { TranscriptModelProps } from '@/components/TranscriptSettings';
 import { SelectedDevices } from '@/components/DeviceSelection';
 import { configService, ModelConfig } from '@/services/configService';
 import { invoke } from '@tauri-apps/api/core';
+import { readRecordingLanguage, syncRecordingLanguage } from '@/services/recordingLanguage';
+import { DEFAULT_WHISPER_MODEL } from '@/constants/modelDefaults';
 import Analytics from '@/lib/analytics';
 import { BetaFeatures, BetaFeatureKey, loadBetaFeatures, saveBetaFeatures } from '@/types/betaFeatures';
 
@@ -111,8 +113,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
 
   // Transcript model configuration state
   const [transcriptModelConfig, setTranscriptModelConfig] = useState<TranscriptModelProps>({
-    provider: 'parakeet',
-    model: 'parakeet-tdt-0.6b-v3-int8',
+    provider: 'localWhisper',
+    model: DEFAULT_WHISPER_MODEL,
     apiKey: null
   });
 
@@ -141,13 +143,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   });
 
   // Language preference state
-  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('primaryLanguage');
-      return saved || 'auto';
-    }
-    return 'auto';
-  });
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(readRecordingLanguage);
 
   // UI preferences state
   const [showConfidenceIndicator, setShowConfidenceIndicator] = useState<boolean>(() => {
@@ -213,8 +209,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
         const config = await configService.getTranscriptConfig();
         if (config && mountedRef.current) {
           setTranscriptModelConfig({
-            provider: config.provider || 'parakeet',
-            model: config.model || 'parakeet-tdt-0.6b-v3-int8',
+            provider: config.provider || 'localWhisper',
+            model: config.model || DEFAULT_WHISPER_MODEL,
             apiKey: config.apiKey || null
           });
         }
@@ -228,7 +224,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   // Sync language preference to Rust on mount (fixes startup desync bug)
   useEffect(() => {
     if (selectedLanguage) {
-      invoke('set_language_preference', { language: selectedLanguage })
+      syncRecordingLanguage(selectedLanguage)
         .catch(err => {
           console.error('[ConfigContext] Failed to sync language preference to Rust on startup:', err);
         });
@@ -493,7 +489,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       localStorage.setItem('primaryLanguage', lang);
     }
     // Sync with Rust in-memory state for live recording
-    invoke('set_language_preference', { language: lang }).catch(err =>
+    syncRecordingLanguage(lang).catch(err =>
       console.error('Failed to sync language preference to Rust:', err)
     );
   }, []);

@@ -48,18 +48,12 @@ export function TranscriptPanel({
     <div ref={transcriptContainerRef} className="flex h-full min-h-0 w-full flex-col overflow-y-auto text-foreground">
       {/* Title area - Sticky header */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4 sm:px-7">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-28">
           <h2 className="truncate text-lg font-semibold">
             {!meetingTitle || meetingTitle === '+ New Call' ? '新建会议' : meetingTitle}
           </h2>
         </div>
-        <div className="agb-toolbar flex flex-wrap items-center gap-2">
-          {isRecording && (
-            <span className="agb-chip flex items-center gap-1.5 rounded-full border border-border bg-muted px-2.5 py-1 text-[11px] text-muted-foreground">
-              <span className={`h-1.5 w-1.5 rounded-full ${isPaused ? 'bg-amber-500' : 'bg-red-500'}`} />
-              {isPaused ? '录音已暂停' : '正在录音'}
-            </span>
-          )}
+        <div className="agb-toolbar flex min-w-0 max-w-full flex-wrap items-center gap-2">
           {transcripts.length > 0 && <span className="text-[11px] tabular-nums text-muted-foreground">{transcripts.length} 段转写</span>}
               <ButtonGroup>
                 {transcripts?.length > 0 && (

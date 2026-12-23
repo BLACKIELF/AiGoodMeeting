@@ -189,6 +189,7 @@ pub struct RecordingManager {
     stream_manager: AudioStreamManager,
     pipeline_manager: AudioPipelineManager,
     recording_saver: RecordingSaver,
+    stopped_duration: Option<(f64, f64)>,
     device_monitor: Option<AudioDeviceMonitor>,
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
 }
@@ -209,6 +210,7 @@ impl RecordingManager {
             stream_manager,
             pipeline_manager,
             recording_saver: RecordingSaver::new(),
+            stopped_duration: None,
             device_monitor: Some(device_monitor),
             device_event_receiver: Some(device_event_receiver),
         }
@@ -238,6 +240,7 @@ impl RecordingManager {
         let (recording_sender, recording_receiver) = mpsc::unbounded_channel::<AudioChunk>();
 
         // Start recording state first
+        self.stopped_duration = None;
         self.state.start_recording()?;
 
         // Get device information for adaptive mixing
@@ -282,12 +285,12 @@ impl RecordingManager {
             system_device.as_ref().map(|d| d.name.clone())
         );
 
-        // Give the pipeline a moment to fully initialize before starting streams
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
         // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
         // Pipeline handles mixing and distribution to both recording and transcription
-        self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None).await?;
+        if let Err(error) = self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None).await {
+            self.cleanup_without_save().await;
+            return Err(error.into());
+        }
 
         // Start device monitoring to detect disconnects
         if let Some(ref mut monitor) = self.device_monitor {
@@ -307,61 +310,24 @@ impl RecordingManager {
 
     /// Stop recording streams without saving (for use when waiting for transcription)
     pub async fn stop_streams_only(&mut self) -> Result<()> {
-        info!("Stopping recording streams only");
-
-        // Stop device monitoring
+        // Freeze the clocks before draining. Decoder and file IO time do not
+        // belong in the saved duration, including when stopped during a pause.
+        if self.stopped_duration.is_none() {
+            self.stopped_duration = self.state.get_recording_duration()
+                .zip(self.state.get_active_recording_duration());
+        }
         if let Some(ref mut monitor) = self.device_monitor {
             monitor.stop_monitoring().await;
         }
-
-        // Stop recording state first
+        let streams = self.stream_manager.shutdown().await;
         self.state.stop_recording();
-
-        // Stop audio streams
-        if let Err(e) = self.stream_manager.stop_streams() {
-            error!("Error stopping audio streams: {}", e);
-        }
-
-        // Stop audio pipeline
-        if let Err(e) = self.pipeline_manager.stop().await {
-            error!("Error stopping audio pipeline: {}", e);
-        }
-
-        debug!("Recording streams stopped successfully");
-        Ok(())
+        let pipeline = self.pipeline_manager.stop().await;
+        streams.and(pipeline)
     }
 
-    /// Stop streams and force immediate pipeline flush to process all accumulated audio
+    /// Closing the last input sender flushes the mixer and VAD in order.
     pub async fn stop_streams_and_force_flush(&mut self) -> Result<()> {
-        info!("🚀 Stopping recording streams with IMMEDIATE pipeline flush");
-
-        // CRITICAL: Stop device monitor FIRST to prevent continuous WASAPI polling on Windows
-        // This fixes the slow shutdown issue where device enumeration runs for 90+ seconds
-        if let Some(ref mut monitor) = self.device_monitor {
-            info!("Stopping device monitor first...");
-            monitor.stop_monitoring().await;
-        }
-
-        // Stop recording state first - this clears device references
-        self.state.stop_recording();
-
-        // Stop audio streams immediately
-        if let Err(e) = self.stream_manager.stop_streams() {
-            error!("Error stopping audio streams: {}", e);
-        }
-
-        // CRITICAL: Force pipeline to flush ALL accumulated audio before stopping
-        debug!("💨 Forcing pipeline to flush accumulated audio immediately");
-        if let Err(e) = self.pipeline_manager.force_flush_and_stop().await {
-            error!("Error during force flush: {}", e);
-        }
-
-        // CRITICAL: Full cleanup to release all Arc references and resources
-        // This ensures microphone is released even if Drop is delayed
-        self.state.cleanup();
-
-        info!("✅ Recording streams stopped with immediate flush completed");
-        Ok(())
+        self.stop_streams_only().await
     }
 
     /// Save recording after transcription is complete
@@ -369,7 +335,7 @@ impl RecordingManager {
         debug!("Saving recording with transcript chunks");
 
         // Get actual recording duration from state
-        let recording_duration = self.state.get_active_recording_duration();
+        let recording_duration = self.get_active_recording_duration();
         info!("Recording duration from state: {:?}s", recording_duration);
 
         // Save the recording with actual duration
@@ -382,7 +348,7 @@ impl RecordingManager {
             }
             Err(e) => {
                 error!("Failed to save recording: {}", e);
-                // Don't fail the stop operation if saving fails
+                return Err(anyhow::anyhow!(e));
             }
         }
 
@@ -392,41 +358,9 @@ impl RecordingManager {
 
     /// Stop recording and save audio (legacy method)
     pub async fn stop_recording<R: tauri::Runtime>(&mut self, app: &tauri::AppHandle<R>) -> Result<()> {
-        info!("Stopping recording manager");
-
-        // Get recording duration BEFORE stopping (important!)
-        let recording_duration = self.state.get_active_recording_duration();
-        info!("Recording duration before stop: {:?}s", recording_duration);
-
-        // Stop recording state first
-        self.state.stop_recording();
-
-        // Stop audio streams
-        if let Err(e) = self.stream_manager.stop_streams() {
-            error!("Error stopping audio streams: {}", e);
-        }
-
-        // Stop audio pipeline
-        if let Err(e) = self.pipeline_manager.stop().await {
-            error!("Error stopping audio pipeline: {}", e);
-        }
-
-        // Save the recording with actual duration
-        match self.recording_saver.stop_and_save(app, recording_duration).await {
-            Ok(Some(file_path)) => {
-                info!("Recording saved successfully to: {}", file_path);
-            }
-            Ok(None) => {
-                info!("Recording not saved (auto-save disabled or no audio data)");
-            }
-            Err(e) => {
-                error!("Failed to save recording: {}", e);
-                // Don't fail the stop operation if saving fails
-            }
-        }
-
-        info!("Recording manager stopped");
-        Ok(())
+        let streams = self.stop_streams_only().await;
+        let save = self.save_recording_only(app).await;
+        streams.and(save)
     }
 
     /// Get recording stats from the saver
@@ -468,12 +402,12 @@ impl RecordingManager {
 
     /// Get recording duration
     pub fn get_recording_duration(&self) -> Option<f64> {
-        self.state.get_recording_duration()
+        self.stopped_duration.map(|d| d.0).or_else(|| self.state.get_recording_duration())
     }
 
     /// Get active recording duration (excluding pauses)
     pub fn get_active_recording_duration(&self) -> Option<f64> {
-        self.state.get_active_recording_duration()
+        self.stopped_duration.map(|d| d.1).or_else(|| self.state.get_active_recording_duration())
     }
 
     /// Get total pause duration
@@ -514,6 +448,10 @@ impl RecordingManager {
         self.recording_saver.set_meeting_name(name);
     }
 
+    pub(crate) fn transcript_writer(&self) -> super::recording_saver::TranscriptWriter {
+        self.recording_saver.transcript_writer()
+    }
+
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
@@ -538,21 +476,11 @@ impl RecordingManager {
 
     /// Cleanup all resources without saving
     pub async fn cleanup_without_save(&mut self) {
-        if self.is_recording() {
-            debug!("Stopping recording without saving during cleanup");
-
-            // Stop recording state first
-            self.state.stop_recording();
-
-            // Stop audio streams
-            if let Err(e) = self.stream_manager.stop_streams() {
-                error!("Error stopping audio streams during cleanup: {}", e);
-            }
-
-            // Stop audio pipeline
-            if let Err(e) = self.pipeline_manager.stop().await {
-                error!("Error stopping audio pipeline during cleanup: {}", e);
-            }
+        if let Err(error) = self.stop_streams_only().await {
+            warn!("Failed to stop recording during cleanup: {error}");
+        }
+        if let Err(error) = self.recording_saver.drain().await {
+            warn!("Failed to close audio saver during cleanup: {error}");
         }
         self.state.cleanup();
     }

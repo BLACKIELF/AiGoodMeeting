@@ -150,6 +150,14 @@ impl SettingsRepository {
 
     }
 
+    /// Startup and onboarding may race a user selection. Never overwrite it.
+    pub async fn ensure_transcript_config(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        let config = crate::config::default_transcript_config();
+        sqlx::query("INSERT INTO transcript_settings (id, provider, model) SELECT '1', $1, $2 WHERE NOT EXISTS (SELECT 1 FROM transcript_settings)")
+            .bind(config.provider).bind(config.model).execute(pool).await?;
+        Ok(())
+    }
+
     pub async fn save_transcript_config(
         pool: &SqlitePool,
         provider: &str,
@@ -194,11 +202,11 @@ impl SettingsRepository {
         let query = format!(
             r#"
             INSERT INTO transcript_settings (id, provider, model, "{}")
-            VALUES ('1', 'parakeet', '{}', $1)
+            VALUES ('1', 'localWhisper', '{}', $1)
             ON CONFLICT(id) DO UPDATE SET
                 "{}" = $1
             "#,
-            api_key_column, crate::config::DEFAULT_PARAKEET_MODEL, api_key_column
+            api_key_column, crate::config::default_transcript_config().model, api_key_column
         );
         sqlx::query(&query).bind(api_key).execute(pool).await?;
 
@@ -227,8 +235,8 @@ impl SettingsRepository {
             "SELECT {} FROM transcript_settings WHERE id = '1' LIMIT 1",
             api_key_column
         );
-        let api_key = sqlx::query_scalar(&query).fetch_optional(pool).await?;
-        Ok(api_key)
+        let api_key = sqlx::query_scalar::<_, Option<String>>(&query).fetch_optional(pool).await?;
+        Ok(api_key.flatten())
     }
 
     pub async fn delete_api_key(
@@ -344,5 +352,29 @@ impl SettingsRepository {
         .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transcript_defaults_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn onboarding_only_seeds_an_unconfigured_database() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20250916100000_initial_schema.sql"))
+            .execute(&pool).await.unwrap();
+        SettingsRepository::ensure_transcript_config(&pool).await.unwrap();
+        let config = SettingsRepository::get_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!(config.provider, "localWhisper");
+        assert_eq!(config.model, crate::config::DEFAULT_WHISPER_MODEL);
+        assert_eq!(SettingsRepository::get_transcript_api_key(&pool, &config.provider).await.unwrap(), None);
+        SettingsRepository::save_transcript_config(&pool, "parakeet", crate::config::DEFAULT_PARAKEET_MODEL)
+            .await.unwrap();
+        SettingsRepository::ensure_transcript_config(&pool).await.unwrap();
+        let saved = SettingsRepository::get_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!(saved.provider, "parakeet");
+        assert_eq!(saved.model, crate::config::DEFAULT_PARAKEET_MODEL);
     }
 }

@@ -14,6 +14,7 @@ interface WorkbenchCardsProps {
   isRecording: boolean;
   isPaused: boolean;
   recordingStatus: string;
+  liveStatus?: ReactNode;
   canImport: boolean;
   transcript: ReactNode;
   recordingControls: ReactNode;
@@ -28,6 +29,7 @@ export function WorkbenchCards({
   isRecording,
   isPaused,
   recordingStatus,
+  liveStatus,
   canImport,
   transcript,
   recordingControls,
@@ -61,7 +63,7 @@ export function WorkbenchCards({
       <main className="agb-workbench-overview">
         <header className="agb-workbench-header">
           <h1>工作台</h1>
-          {isRecording && <span className="agb-workbench-live">{isPaused ? '已暂停' : '录音中'}</span>}
+          {isRecording && (liveStatus ?? <span className="agb-workbench-live">{isPaused ? '已暂停' : '录音中'}</span>)}
         </header>
         <QuickHandoffStrip mode="arm" className="mb-3" />
         <CardWorkspace

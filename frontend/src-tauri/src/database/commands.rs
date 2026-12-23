@@ -205,14 +205,8 @@ pub async fn initialize_fresh_database(app: AppHandle) -> Result<(), String> {
         error!("Failed to set default summary model config: {}", e);
     }
 
-    // Default Transcription Model: Parakeet
-    if let Err(e) = crate::database::repositories::setting::SettingsRepository::save_transcript_config(
-        pool,
-        "parakeet",
-        crate::config::DEFAULT_PARAKEET_MODEL,
-    ).await {
-        error!("Failed to set default transcription model config: {}", e);
-    }
+    crate::database::repositories::setting::SettingsRepository::ensure_transcript_config(pool)
+        .await.map_err(|e| format!("Failed to initialize transcription settings: {e}"))?;
 
     info!("Fresh database initialized successfully with default models");
 

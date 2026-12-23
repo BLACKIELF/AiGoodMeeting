@@ -3,6 +3,8 @@ pub mod audio_processing;
 pub mod decoder;
 pub mod encode;
 pub mod ffmpeg;
+mod live_vad;
+mod stream_resampler;
 pub mod vad;
 
 // Modularized device management

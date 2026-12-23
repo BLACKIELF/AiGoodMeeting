@@ -28,10 +28,13 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
     const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
 
-    // Sync uiProvider when backend config changes (e.g., after model selection or initial load)
+    // A live diagnostic can open the Whisper catalog without mutating the
+    // saved provider until the user selects a model.
+    const [openWhisper] = useState(() => typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('engine') === 'localWhisper');
     useEffect(() => {
-        setUiProvider(transcriptModelConfig.provider);
-    }, [transcriptModelConfig.provider]);
+        setUiProvider(openWhisper ? 'localWhisper' : transcriptModelConfig.provider);
+    }, [transcriptModelConfig.provider, openWhisper]);
 
     useEffect(() => {
         if (transcriptModelConfig.provider === 'localWhisper' || transcriptModelConfig.provider === 'parakeet') {
@@ -151,6 +154,13 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
 
                         </div>
                     </div>
+
+                    {uiProvider === 'parakeet' && (
+                        <aside className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-muted/60 px-3 py-2 text-sm text-foreground" role="status">
+                            <span className="min-w-0 flex-1 basis-48">Parakeet v3 仅支持欧洲语言。中文或中英混合会议请使用本地 Whisper。</span>
+                            <Button variant="outline" size="sm" onClick={() => setUiProvider('localWhisper')}>选择 Whisper 模型</Button>
+                        </aside>
+                    )}
 
                     {uiProvider === 'localWhisper' && (
                         <div className="mt-6">

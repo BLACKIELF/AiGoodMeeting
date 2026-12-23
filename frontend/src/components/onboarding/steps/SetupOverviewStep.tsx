@@ -30,7 +30,7 @@ export function SetupOverviewStep() {
     {
       number: 1,
       type: 'transcription',
-      title: '下载转写模型',
+      title: '准备本地转写模型',
     },
     {
       number: 2,
@@ -46,7 +46,7 @@ export function SetupOverviewStep() {
   return (
     <OnboardingContainer
       title="准备本地模型"
-      description="首次使用需下载转写和纪要模型，之后可在本机处理。"
+      description="优先使用已有模型。缺少转写模型时会下载 Whisper large-v3-turbo（约 1.5 GB）。"
       step={2}
       totalSteps={isMac ? 4 : 3}
     >

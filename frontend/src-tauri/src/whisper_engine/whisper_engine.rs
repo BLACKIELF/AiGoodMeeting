@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
-use whisper_rs::{WhisperContext, WhisperContextParameters, FullParams, SamplingStrategy};
+use whisper_rs::{WhisperContext, WhisperContextParameters};
 use serde::{Serialize, Deserialize};
 use anyhow::{Result, anyhow};
 use reqwest::Client;
@@ -67,14 +67,8 @@ const CANCEL_DOWNLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct WhisperEngine {
     models_dir: PathBuf,
-    current_context: Arc<RwLock<Option<WhisperContext>>>,
-    current_model: Arc<RwLock<Option<String>>>,
+    current_context: RwLock<Option<(String, Arc<WhisperContext>)>>,
     available_models: Arc<RwLock<HashMap<String, ModelInfo>>>,
-    // State tracking for smart logging
-    last_transcription_was_short: Arc<RwLock<bool>>,
-    short_audio_warning_logged: Arc<RwLock<bool>>,
-    // Performance optimization: reduce logging frequency
-    transcription_count: Arc<RwLock<u64>>,
     // A model remains active until its owning worker has completed cleanup.
     active_downloads: Arc<Mutex<HashMap<String, Arc<ActiveDownload>>>>,
     #[cfg(test)]
@@ -183,14 +177,8 @@ impl WhisperEngine {
         
         let engine = Self {
             models_dir,
-            current_context: Arc::new(RwLock::new(None)),
-            current_model: Arc::new(RwLock::new(None)),
+            current_context: RwLock::new(None),
             available_models: Arc::new(RwLock::new(HashMap::new())),
-            // Initialize state tracking
-            last_transcription_was_short: Arc::new(RwLock::new(false)),
-            short_audio_warning_logged: Arc::new(RwLock::new(false)),
-            // Performance optimization: reduce logging frequency
-            transcription_count: Arc::new(RwLock::new(0)),
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             download_state_test_hook: std::sync::Mutex::new(None),
@@ -294,14 +282,13 @@ impl WhisperEngine {
     }
     
     pub async fn load_model(&self, model_name: &str) -> Result<()> {
-        let models = self.available_models.read().await;
-        let model_info = models.get(model_name)
+        let model_info = self.available_models.read().await.get(model_name).cloned()
             .ok_or_else(|| anyhow!("Model {} not found", model_name))?;
 
         match model_info.status {
             ModelStatus::Available => {
                 // FIX 5: Check if this model is already loaded
-                if let Some(current_model) = self.current_model.read().await.as_ref() {
+                if let Some(current_model) = self.get_current_model().await {
                     if current_model == model_name {
                         log::info!("Model {} is already loaded, skipping reload", model_name);
                         return Ok(());
@@ -339,20 +326,10 @@ impl WhisperEngine {
                     acceleration.gpu_device,
                 );
 
-                // PERFORMANCE: Suppress verbose C library logs during model loading
-                // This hides the excessive Metal/GGML initialization logs in release builds
-                let ctx = {
-                    // let _suppressor = crate::whisper_engine::StderrSuppressor::new();
-
-                    // Load whisper context with hardware-optimized parameters
+                let ctx = tokio::task::spawn_blocking(move || {
                     WhisperContext::new_with_params(&model_info.path.to_string_lossy(), context_param)
-                        .map_err(|e| anyhow!("Failed to load model {}: {}", model_name, e))?
-                    // Suppressor dropped here, stderr restored
-                };
-
-                // Update current context and model
-                *self.current_context.write().await = Some(ctx);
-                *self.current_model.write().await = Some(model_name.to_string());
+                }).await?.map_err(|e| anyhow!("Failed to load model {}: {}", model_name, e))?;
+                *self.current_context.write().await = Some((model_name.to_owned(), Arc::new(ctx)));
 
                 // Enhanced acceleration status reporting
                 let acceleration_status = acceleration.status_label();
@@ -377,467 +354,110 @@ impl WhisperEngine {
         }
     }
 
-    pub async fn unload_model(&self) -> bool  {
-        let mut ctx_guard = self.current_context.write().await;
-        let unloaded = ctx_guard.take().is_some();
-        if unloaded {
-            log::info!("📉Whisper model unloaded");
+    pub async fn unload_model(&self) -> bool {
+        let previous = self.current_context.write().await.take();
+        let loaded = previous.is_some();
+        if loaded {
+            let _ = tokio::task::spawn_blocking(move || drop(previous)).await;
         }
-
-        let mut model_name_guard = self.current_model.write().await;
-        model_name_guard.take();
-
-        unloaded
+        loaded
     }
 
     pub async fn get_current_model(&self) -> Option<String> {
-        self.current_model.read().await.clone()
+        self.current_context.read().await.as_ref().map(|(name, _)| name.clone())
     }
-    
+
     pub async fn is_model_loaded(&self) -> bool {
         self.current_context.read().await.is_some()
     }
-    
-    // Enhanced function to clean repetitive text patterns and meaningless outputs
-    fn clean_repetitive_text(text: &str) -> String {
-        if text.is_empty() {
-            return String::new();
-        }
 
-        // Check for obviously meaningless patterns first
-        if Self::is_meaningless_output(text) {
-            // Performance optimization: reduce meaningless output logging to debug level
-            perf_debug!("Detected meaningless output, returning empty: '{}'", text);
-            return String::new();
-        }
-
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 3 {
-            return text.to_string();
-        }
-
-        // Enhanced repetition detection with sliding window
-        let cleaned_words = Self::remove_word_repetitions(&words);
-
-        // Remove phrase repetitions with more sophisticated detection
-        let cleaned_words = Self::remove_phrase_repetitions(&cleaned_words);
-
-        // Check for overall repetition ratio
-        let final_text = cleaned_words.join(" ");
-        if Self::calculate_repetition_ratio(&final_text) > 0.7 {
-            // Performance optimization: reduce repetition ratio logging to debug level
-            perf_debug!("High repetition ratio detected, filtering out: '{}'", final_text);
-            return String::new();
-        }
-
-        final_text
-    }
-
-    // Check for obviously meaningless patterns
     fn is_meaningless_output(text: &str) -> bool {
-        let text_lower = text.to_lowercase();
-
-        // Check for common meaningless patterns
-        let meaningless_patterns = [
-            "thank you for watching",
-            "thanks for watching",
-            "like and subscribe",
-            "music playing",
-            "applause",
-            "laughter",
-            "um um um",
-            "uh uh uh",
-            "ah ah ah",
-        ];
-
-        for pattern in &meaningless_patterns {
-            if text_lower.contains(pattern) {
-                return true;
-            }
-        }
-
-        // Check if text is mostly the same character or very short repetitive patterns
-        let unique_chars: HashSet<char> = text.chars().collect();
-        if unique_chars.len() <= 3 && text.len() > 10 {
+        let content: String = text.chars().filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase).collect();
+        if content.is_empty() { return true; }
+        // Match entire credits only. A discussion of a video is meeting content.
+        if matches!(content.as_str(),
+            "请不吝点赞订阅转发打赏支持明镜与点点栏目" | "谢谢观看" | "感谢观看" | "感谢收看"
+            | "amaraorg" | "thankyouforwatching" | "thanksforwatching" | "likeandsubscribe"
+            | "musicplaying" | "applause" | "laughter" | "umumum" | "uhuhuh" | "ahahah"
+            | "以下是普通话会议记录使用简体中文和准确标点"
+        ) || (content.starts_with("字幕由") && content.ends_with("提供")
+            && !text.trim_matches(|c: char| !c.is_alphanumeric()).contains(['。','！','？','，','；'])) {
             return true;
         }
-
-        false
+        content.chars().count() > 10 && content.chars().collect::<HashSet<_>>().len() <= 3
     }
 
-    // Enhanced word repetition removal
-    fn remove_word_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        let mut cleaned_words = Vec::new();
+    pub(super) fn clean_repetitive_text(text: &str) -> String {
+        // Compare Unicode clauses, including punctuation-separated repetitions.
+        // Keep two intentional acknowledgements and the final punctuation.
+        let chars: Vec<char> = text.trim().chars().collect();
+        let mut letters = chars.iter().filter(|c| c.is_alphanumeric());
+        if let Some(first) = letters.next() {
+            if letters.clone().take(10).count() == 10 && letters.all(|c| c == first) {
+                return String::new();
+            }
+        }
+        let mut out = String::new();
         let mut i = 0;
-
-        while i < words.len() {
-            let current_word = words[i];
-            let mut repeat_count = 1;
-
-            // Count consecutive repetitions of the same word
-            while i + repeat_count < words.len() && words[i + repeat_count] == current_word {
-                repeat_count += 1;
-            }
-
-            // Be more aggressive: if word is repeated 2+ times, only keep one instance
-            if repeat_count >= 2 {
-                cleaned_words.push(current_word);
-                i += repeat_count;
-            } else {
-                cleaned_words.push(current_word);
-                i += 1;
-            }
-        }
-
-        cleaned_words
-    }
-
-    // Enhanced phrase repetition removal with variable length detection
-    fn remove_phrase_repetitions<'a>(words: &'a [&'a str]) -> Vec<&'a str> {
-        if words.len() < 4 {
-            return words.to_vec();
-        }
-
-        let mut final_words = Vec::new();
-        let mut i = 0;
-
-        while i < words.len() {
-            let mut phrase_found = false;
-
-            // Check for 2-word to 5-word phrase repetitions
-            for phrase_len in 2..=std::cmp::min(5, (words.len() - i) / 2) {
-                if i + phrase_len * 2 <= words.len() {
-                    let phrase1 = &words[i..i + phrase_len];
-                    let phrase2 = &words[i + phrase_len..i + phrase_len * 2];
-
-                    if phrase1 == phrase2 {
-                        // Add the phrase once and skip the repetition
-                        final_words.extend_from_slice(phrase1);
-                        i += phrase_len * 2;
-                        phrase_found = true;
-                        break;
-                    }
+        while i < chars.len() {
+            let mut next = i + 1;
+            for n in 2..=12.min((chars.len() - i) / 3) {
+                let clause = &chars[i..i+n];
+                if !clause[0].is_alphanumeric() || !clause[n-1].is_alphanumeric() { continue; }
+                let mut end = i+n;
+                let mut copies = 1;
+                loop {
+                    let mut start = end;
+                    while start < chars.len() && !chars[start].is_alphanumeric() { start += 1; }
+                    if chars.get(start..start+n) != Some(clause) { break; }
+                    copies += 1;
+                    end = start+n;
+                }
+                if copies >= 3 {
+                    out.extend(clause);
+                    next = end;
+                    break;
                 }
             }
-
-            if !phrase_found {
-                final_words.push(words[i]);
-                i += 1;
-            }
+            if next == i+1 { out.push(chars[i]); }
+            i = next;
         }
-
-        final_words
+        if Self::is_meaningless_output(&out) { String::new() } else { out }
     }
 
-    // Calculate repetition ratio in text
-    fn calculate_repetition_ratio(text: &str) -> f32 {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 4 {
-            return 0.0;
-        }
-
-        let mut word_counts = HashMap::new();
-        for word in &words {
-            *word_counts.entry(word.to_lowercase()).or_insert(0usize) += 1;
-        }
-
-        let total_words = words.len() as f32;
-        let repeated_words: usize = word_counts.values().map(|&count| count.saturating_sub(1)).sum();
-
-        repeated_words as f32 / total_words
-    }
-    
-    /// Transcribe audio with streaming support for partial results and adaptive quality
-    pub async fn transcribe_audio_with_confidence(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<(String, f32, bool)> {
-        let ctx_lock = self.current_context.read().await;
-        let ctx = ctx_lock.as_ref()
-            .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
-
-        // Get adaptive configuration based on hardware
-        let hardware_profile = crate::audio::HardwareProfile::detect();
-        let adaptive_config = hardware_profile.get_whisper_config();
-
-        // ADAPTIVE parameters - optimized for current hardware
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: adaptive_config.beam_size as i32,
-            patience: 1.0
-        });
-
-        // Configure with adaptive settings
-        // If language is "auto" or None, use automatic language detection (pass None)
-        // If language is "auto-translate", enable translation to English
-        // Otherwise, use the specified language code
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
+    pub(crate) async fn decode(
+        &self, audio: Vec<f32>, language: Option<String>, prompt: Option<String>, retry: bool,
+    ) -> Result<super::decode::Decoded> {
+        // Only clone the Arc under the read guard. Neither model changes nor
+        // status queries wait on the synchronous C++ decoder.
+        let ctx = self.current_context.read().await.as_ref()
+            .map(|(_, ctx)| Arc::clone(ctx)).ok_or_else(|| anyhow!("No model loaded"))?;
+        let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let request = super::decode::DecodeRequest {
+            audio, language, prompt, retry, cancel,
+            deadline: retry.then(|| std::time::Instant::now() + Duration::from_secs(12)),
         };
-        params.set_language(language_code);
-        params.set_translate(should_translate);
-
-        // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics
-        // The "single timestamp ending - skip entire chunk" optimization incorrectly discards
-        // complete, valid transcriptions. Disabling timestamps forces whisper to return ALL text.
-        params.set_no_timestamps(true);     // Prevent timestamp-based segment skipping
-        params.set_token_timestamps(true);  // Keep for any timestamp-aware features
-
-        // PERFORMANCE: Disable ALL whisper.cpp internal printing
-        // This reduces C library log spam significantly
-        params.set_print_special(false);      // Don't print special tokens
-        params.set_print_progress(false);     // Don't print progress
-        params.set_print_realtime(false);     // Don't print realtime info
-        params.set_print_timestamps(false);   // Don't print timestamps
-
-        // Additional suppression to reduce C library verbosity
-        params.set_suppress_blank(true);
-        params.set_suppress_non_speech_tokens(true);
-        params.set_temperature(adaptive_config.temperature);
-        params.set_max_initial_ts(1.0);
-        params.set_entropy_thold(2.4);
-        params.set_logprob_thold(-1.0);
-        // BALANCED FIX: Lowered from 0.75 to 0.55 to allow quiet speech detection
-        // Previous value was too aggressive and rejected valid quiet speech
-        // 0.55 is balanced - prevents hallucinations while preserving quiet speech
-        params.set_no_speech_thold(0.55);
-        params.set_max_len(200);
-        params.set_single_segment(false);
-
-        // Set thread count based on hardware (if supported by whisper.cpp)
-        if let Some(_max_threads) = adaptive_config.max_threads {
-            // Note: whisper.cpp may or may not expose thread control through params
-            // Removed debug log to reduce I/O overhead in transcription hot path
-        }
-
-        let duration_seconds = audio_data.len() as f64 / 16000.0;
-        let is_partial = duration_seconds < 15.0; // Consider chunks under 15s as partial
-
-        // PERFORMANCE: Suppress verbose C library logs during transcription
-        // This hides whisper_full_with_state debug logs and beam search details
-        let (num_segments, state) = {
-            // let _suppressor = crate::whisper_engine::StderrSuppressor::new();
-
-            let mut state = ctx.create_state()?;
-            state.full(params, &audio_data)?;
-            let num_segments = state.full_n_segments();
-
-            (num_segments, state)
-            // Suppressor dropped here, stderr restored
-        };
-        let mut result = String::new();
-        let mut total_confidence = 0.0;
-        let mut segment_count = 0;
-
-        let num_segments = num_segments?;
-        for i in 0..num_segments {
-            let segment_text = match state.full_get_segment_text_lossy(i) {
-                Ok(text) => text,
-                Err(_) => continue,
-            };
-
-            // Calculate confidence based on segment length and duration (simplified approach)
-            let segment_length = segment_text.len() as f32;
-            let segment_confidence = if segment_length > 0.0 {
-                (segment_length / 100.0).min(0.9) + 0.1 // 0.1 to 1.0 confidence based on text length
-            } else {
-                0.1
-            };
-            total_confidence += segment_confidence;
-            segment_count += 1;
-
-            let cleaned_text = segment_text.trim();
-            if !cleaned_text.is_empty() {
-                if !result.is_empty() {
-                    result.push(' ');
-                }
-                result.push_str(cleaned_text);
-            }
-        }
-
-        let final_result = result.trim().to_string();
-        let cleaned_result = Self::clean_repetitive_text(&final_result);
-
-        let avg_confidence = if segment_count > 0 {
-            total_confidence / segment_count as f32
+        let job = tokio::task::spawn_blocking(move || super::decode::run(&ctx, request));
+        if retry {
+            tokio::time::timeout(Duration::from_secs(13), job).await??
         } else {
-            0.0
-        };
-
-        Ok((cleaned_result, avg_confidence, is_partial))
+            job.await?
+        }
     }
 
-    pub async fn transcribe_audio(&self, audio_data: Vec<f32>, language: Option<String>) -> Result<String> {
-        let ctx_lock = self.current_context.read().await;
-        let ctx = ctx_lock.as_ref()
-            .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
-
-        // Get adaptive configuration based on hardware
-        let hardware_profile = crate::audio::HardwareProfile::detect();
-        let adaptive_config = hardware_profile.get_whisper_config();
-
-        // ADAPTIVE parameters - optimized for current hardware
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: adaptive_config.beam_size as i32,
-            patience: 1.0
-        });
-
-        // Configure for good quality
-        // If language is "auto" or None, use automatic language detection (pass None)
-        // If language is "auto-translate", enable translation to English
-        // Otherwise, use the specified language code
-        let (language_code, should_translate) = match language.as_deref() {
-            Some("auto") | None => (None, false),
-            Some("auto-translate") => (None, true),
-            Some(lang) => (Some(lang), false),
-        };
-        params.set_language(language_code);
-        params.set_translate(should_translate);
-
-        // CRITICAL: Disable timestamp tokens to prevent whisper.cpp chunking heuristics
-        // The "single timestamp ending - skip entire chunk" optimization incorrectly discards
-        // complete, valid transcriptions. Disabling timestamps forces whisper to return ALL text.
-        params.set_no_timestamps(true);     // Prevent timestamp-based segment skipping
-        params.set_token_timestamps(true);  // Keep for any timestamp-aware features
-
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-
-        // BALANCED settings - good quality with reasonable speed
-        params.set_suppress_blank(true);
-        params.set_suppress_non_speech_tokens(true);
-        params.set_temperature(0.3);             // Lower than 0.4 for consistency, higher than 0.0 for quality
-        params.set_max_initial_ts(1.0);
-        params.set_entropy_thold(2.4);
-        params.set_logprob_thold(-1.0);
-        // BALANCED FIX: Lowered from 0.75 to 0.55 to allow quiet speech detection
-        // Previous value was too aggressive and rejected valid quiet speech
-        // 0.55 is balanced - prevents hallucinations while preserving quiet speech
-        params.set_no_speech_thold(0.55);
-
-        // Reasonable length limits
-        params.set_max_len(200);                 // Reasonable length
-        params.set_single_segment(false);        // Allow multiple segments for better accuracy
-
-        // Note: compression_ratio_threshold would be ideal but not available in current whisper-rs
-        // This would help detect repetitive outputs: params.set_compression_ratio_threshold(2.4);
-
-        // Duration-based optimization is handled by beam search parameters
-        let duration_seconds = audio_data.len() as f64 / 16000.0; // Assuming 16kHz
-        let is_short_audio = duration_seconds < 1.0;
-
-        // Smart logging based on audio duration and previous states
-        let mut should_log_transcription = true;
-        let mut should_log_short_warning = false;
-
-        if is_short_audio {
-            let last_was_short = *self.last_transcription_was_short.read().await;
-            let warning_logged = *self.short_audio_warning_logged.read().await;
-
-            if !warning_logged {
-                should_log_short_warning = true;
-                *self.short_audio_warning_logged.write().await = true;
-            }
-
-            // Only log transcription start if it's the first short audio or previous wasn't short
-            should_log_transcription = !last_was_short;
-
-            *self.last_transcription_was_short.write().await = true;
-        } else {
-            let last_was_short = *self.last_transcription_was_short.read().await;
-
-            // Always log when transitioning from short to normal audio
-            if last_was_short {
-                log::info!("Audio duration normalized, resuming transcription");
-                *self.short_audio_warning_logged.write().await = false;
-            }
-
-            *self.last_transcription_was_short.write().await = false;
-        }
-
-        if should_log_short_warning {
-            log::warn!("Audio duration is short ({:.1}s < 1.0s). Consider padding the input audio with silence. Further short audio warnings will be suppressed.", duration_seconds);
-        }
-
-        // Performance optimization: reduce transcription start logging frequency
-        let transcription_count = {
-            let mut count = self.transcription_count.write().await;
-            *count += 1;
-            *count
-        };
-
-        // Only log every 10th transcription or significant audio (>10s) to reduce I/O overhead
-        if should_log_transcription && (transcription_count % 10 == 0 || duration_seconds > 10.0) {
-            log::info!("Starting transcription #{} of {} samples ({:.1}s duration)",
-                      transcription_count, audio_data.len(), duration_seconds);
-        }
-        let mut state = ctx.create_state()?;
-        state.full(params, &audio_data)?;
-
-        // Extract text with improved segment handling
-        let num_segments = state.full_n_segments()?;
-
-        // Performance optimization: reduce segment completion logging
-        // Only log for significant transcriptions to avoid I/O overhead
-        if (should_log_transcription || num_segments > 0) && (num_segments > 3 || duration_seconds > 5.0) {
-            perf_debug!("Transcription #{} completed with {} segments ({:.1}s)", transcription_count, num_segments, duration_seconds);
-        }
-        let mut result = String::new();
-
-        for i in 0..num_segments {
-            let segment_text = match state.full_get_segment_text_lossy(i) {
-                Ok(text) => text,
-                Err(_) => continue,
-            };
-
-            let _start_time = state.full_get_segment_t0(i).unwrap_or(0);
-            let _end_time = state.full_get_segment_t1(i).unwrap_or(0);
-
-            // Performance optimization: remove per-segment debug logging
-            // This was causing significant I/O overhead during transcription
-            // Only log segments for very long audio (>30s) or when explicitly debugging
-            if duration_seconds > 30.0 {
-                perf_trace!("Segment {} ({:.2}s-{:.2}s): '{}'",
-                           i, _start_time as f64 / 100.0, _end_time as f64 / 100.0, segment_text);
-            }
-
-            // Clean and append segment text
-            let cleaned_text = segment_text.trim();
-            if !cleaned_text.is_empty() {
-                if !result.is_empty() {
-                    result.push(' ');
-                }
-                result.push_str(cleaned_text);
-            }
-        }
-
-        let final_result = result.trim().to_string();
-
-        // Check for repetition loops and clean them up
-        let cleaned_result = Self::clean_repetitive_text(&final_result);
-
-        // Performance optimization: smart logging for transcription results
-        if cleaned_result.is_empty() {
-            // Only log empty results occasionally to reduce spam
-            if should_log_transcription && transcription_count % 20 == 0 {
-                perf_debug!("Transcription #{} result is empty - no speech detected", transcription_count);
-            }
-        } else {
-            if cleaned_result != final_result {
-                log::info!("Cleaned repetitive transcription #{}: '{}' -> '{}'", transcription_count, final_result, cleaned_result);
-            }
-            // Reduce successful transcription logging frequency
-            // Only log every 5th result or significant results (>50 chars) to reduce I/O overhead
-            if transcription_count % 5 == 0 || cleaned_result.len() > 50 || duration_seconds > 10.0 {
-                log::info!("Transcription #{} result: '{}'", transcription_count, cleaned_result);
-            } else {
-                perf_debug!("Transcription #{} result: '{}'", transcription_count, cleaned_result);
-            }
-        }
-
-        Ok(cleaned_result)
+    pub async fn transcribe_audio_with_confidence(&self, audio: Vec<f32>, language: Option<String>) -> Result<(String, f32, bool)> {
+        let partial = audio.len() < 15 * 16000;
+        let prompt = (language.as_deref() == Some("zh")).then(|| super::CHINESE_PROMPT.to_string());
+        let decoded = self.decode(audio, language, prompt, false).await?;
+        Ok((decoded.text, decoded.confidence, partial))
     }
-    
+
+    pub async fn transcribe_audio(&self, audio: Vec<f32>, language: Option<String>) -> Result<String> {
+        Ok(self.transcribe_audio_with_confidence(audio, language).await?.0)
+    }
+
     pub async fn get_models_directory(&self) -> PathBuf {
         self.models_dir.clone()
     }
@@ -855,8 +475,7 @@ impl WhisperEngine {
             .map_err(|e| anyhow!("Failed to read model file header: {}", e))?;
 
         // Check for GGML magic number (various versions and endianness)
-        if buffer.starts_with(b"ggml") || buffer.starts_with(b"GGUF") || buffer.starts_with(b"ggmf") ||
-           buffer.starts_with(b"lmgg") || buffer.starts_with(b"FUGU") || buffer.starts_with(b"fmgg") {
+        if crate::config::valid_whisper_header(&buffer) {
             Ok(())
         } else {
             Err(anyhow!("Invalid model file: missing GGML/GGUF magic number. Found: {:?}",
@@ -1802,5 +1421,39 @@ mod tests {
         assert!(!model_path.exists());
         let models = engine.discover_models().await.unwrap();
         assert!(matches!(tiny_model(&models).status, ModelStatus::Missing));
+    }
+}
+
+#[cfg(test)]
+mod speech_cleanup_tests {
+    use super::WhisperEngine as Engine;
+
+    #[test]
+    fn chinese_and_bilingual_acknowledgements_survive() {
+        for text in ["谢谢大家", "可以可以", "没有没有", "好的好的", "明白明白", "好的", "对", "没问题",
+            "请把谢谢观看这句话删掉", "今天讨论 Amara.org 的字幕", "Thank you for watching the dashboard"] {
+            assert!(!Engine::is_meaningless_output(text));
+            assert_eq!(Engine::clean_repetitive_text(text), text);
+        }
+    }
+
+    #[test]
+    fn standalone_credits_and_noise_are_rejected() {
+        for text in ["请不吝点赞订阅转发打赏支持明镜与点点栏目", "字幕由小组提供。", "字幕由 Amara.org 社区提供",
+            "谢谢观看！", "感谢收看", "Amara.org", "Thank you for watching!", "……。", "啊啊啊啊啊啊啊啊啊啊啊"] {
+            assert!(Engine::is_meaningless_output(text), "{text}");
+            assert!(Engine::clean_repetitive_text(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn collapses_three_or_more_clauses_not_two() {
+        for (input, expected) in [
+            ("先讨论预算讨论预算讨论预算。", "先讨论预算。"),
+            ("可以，可以，可以。", "可以。"),
+            ("next step next step next step now", "next step now"),
+            ("没有没有", "没有没有"),
+            ("谢谢观看，谢谢观看，谢谢观看。", ""),
+        ] { assert_eq!(Engine::clean_repetitive_text(input), expected); }
     }
 }

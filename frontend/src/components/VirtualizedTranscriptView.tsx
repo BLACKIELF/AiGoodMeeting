@@ -117,7 +117,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     );
 });
 
-export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps> = ({
+export const VirtualizedTranscriptView = memo(function VirtualizedTranscriptView({
     segments,
     isRecording = false,
     isPaused = false,
@@ -133,7 +133,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onLoadMore,
     renderSegmentHeader,
     preserveText = false,
-}) => {
+}: VirtualizedTranscriptViewProps) {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
     // Ref for infinite scroll trigger element
@@ -404,4 +404,4 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
             </div>
         </div>
     );
-};
+});

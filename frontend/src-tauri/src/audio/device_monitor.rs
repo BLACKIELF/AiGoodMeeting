@@ -263,8 +263,11 @@ impl AudioDeviceMonitor {
         info!("Stopping device monitor");
         self.stop_signal.notify_one();
 
-        if let Some(handle) = self.monitor_handle.take() {
-            let _ = handle.await;
+        if let Some(mut handle) = self.monitor_handle.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
 
         info!("Device monitor stopped");
@@ -408,8 +411,10 @@ impl Default for AudioDeviceMonitor {
 
 impl Drop for AudioDeviceMonitor {
     fn drop(&mut self) {
-        // Signal stop
         self.stop_signal.notify_one();
+        if let Some(handle) = self.monitor_handle.take() {
+            handle.abort();
+        }
     }
 }
 

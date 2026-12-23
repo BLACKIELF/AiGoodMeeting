@@ -649,7 +649,7 @@ mod tests {
     fn snapshot_has_only_recent_metadata_and_no_credentials() {
         let status = snapshot(true, vec![]);
         assert_eq!(status["schemaVersion"], 1);
-        assert_eq!(status["version"], "4.0.0");
+        assert_eq!(status["version"], "4.1.0");
         assert_eq!(status["isRecording"], true);
         assert!(status["activeMeetingId"].is_null());
         assert_eq!(status["bundleId"], "com.meetily.ai");

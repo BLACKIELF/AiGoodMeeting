@@ -1,3 +1,4 @@
+use super::{live_vad::LiveVad, stream_resampler::StreamResampler};
 use anyhow::{anyhow, Result};
 use silero_rs::{VadConfig, VadSession, VadTransition};
 use log::{debug, info, warn};
@@ -21,7 +22,9 @@ pub struct SpeechSegment {
 pub struct ContinuousVadProcessor {
     session: VadSession,
     chunk_size: usize,
-    sample_rate: u32,
+    resampler: Option<StreamResampler>,
+    max_speech_duration_ms: Option<u32>,
+    live: Option<LiveVad>,
     buffer: Vec<f32>,
     speech_segments: VecDeque<SpeechSegment>,
     current_speech: Vec<f32>,
@@ -34,22 +37,28 @@ pub struct ContinuousVadProcessor {
 
 impl ContinuousVadProcessor {
     pub fn new(input_sample_rate: u32, redemption_time_ms: u32) -> Result<Self> {
-        crate::ensure_onnx_runtime_available()?;
+        Self::new_with_max_duration(input_sample_rate, redemption_time_ms, None)
+    }
 
-        // Live recording and batch imports use different pause lengths.
-        let config = VadConfig {
+    pub(super) fn config(redemption_ms: u32, live: bool) -> VadConfig {
+        VadConfig {
             sample_rate: VAD_SAMPLE_RATE as usize,
-            positive_speech_threshold: 0.50,
-            negative_speech_threshold: 0.35,
-            redemption_time: Duration::from_millis(redemption_time_ms as u64),
-            pre_speech_pad: Duration::from_millis(300),
+            positive_speech_threshold: if live { 0.40 } else { 0.50 },
+            negative_speech_threshold: if live { 0.25 } else { 0.35 },
+            redemption_time: Duration::from_millis(redemption_ms.into()),
+            pre_speech_pad: Duration::from_millis(if live { 350 } else { 300 }),
             post_speech_pad: Duration::from_millis(400),
-            min_speech_time: Duration::from_millis(250),
-        };
+            min_speech_time: Duration::from_millis(if live { 200 } else { 250 }),
+        }
+    }
 
-        debug!("Creating VAD session with: sample_rate={}Hz, redemption={}ms, min_speech={}ms, input_rate={}Hz",
-               VAD_SAMPLE_RATE, redemption_time_ms, 250, input_sample_rate);
-
+    pub fn new_with_max_duration(
+        input_sample_rate: u32,
+        redemption_time_ms: u32,
+        max_speech_duration_ms: Option<u32>,
+    ) -> Result<Self> {
+        crate::ensure_onnx_runtime_available()?;
+        let config = Self::config(redemption_time_ms, max_speech_duration_ms.is_some());
         let session = VadSession::new(config)
             .map_err(|e| anyhow!("Failed to create VAD session: {:?}", e))?;
 
@@ -62,7 +71,10 @@ impl ContinuousVadProcessor {
         Ok(Self {
             session,
             chunk_size: vad_chunk_size,
-            sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k()
+            resampler: (input_sample_rate != VAD_SAMPLE_RATE)
+                .then(|| StreamResampler::new(input_sample_rate)).transpose()?,
+            live: max_speech_duration_ms.map(|_| LiveVad::new(config)),
+            max_speech_duration_ms,
             buffer: Vec::with_capacity(vad_chunk_size * 2),
             speech_segments: VecDeque::new(),
             current_speech: Vec::new(),
@@ -77,82 +89,52 @@ impl ContinuousVadProcessor {
     /// Process incoming audio samples and return any complete speech segments
     /// Handles resampling from input sample rate to 16kHz for VAD processing
     pub fn process_audio(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
-        // Resample to 16kHz if needed
-        let resampled_audio = if self.sample_rate == 16000 {
-            samples.to_vec()
+        if let Some(resampler) = &mut self.resampler {
+            self.buffer.extend(resampler.feed(samples, false)?);
         } else {
-            self.resample_to_16k(samples)?
-        };
-
-        self.buffer.extend_from_slice(&resampled_audio);
-        let mut completed_segments = Vec::new();
-
-        // Process complete 30ms chunks (480 samples at 16kHz)
-        while self.buffer.len() >= self.chunk_size {
-            let chunk: Vec<f32> = self.buffer.drain(..self.chunk_size).collect();
-            self.process_chunk(&chunk)?;
-
-            // Extract any completed speech segments
-            while let Some(segment) = self.speech_segments.pop_front() {
-                completed_segments.push(segment);
-            }
+            self.buffer.extend_from_slice(samples);
         }
-
-        Ok(completed_segments)
+        self.process_frames()?;
+        Ok(self.speech_segments.drain(..).collect())
     }
 
-    /// Improved resampling from input sample rate to 16kHz with anti-aliasing
-    /// Uses linear interpolation and basic low-pass filtering for better quality
-    fn resample_to_16k(&self, samples: &[f32]) -> Result<Vec<f32>> {
-        if self.sample_rate == 16000 {
-            return Ok(samples.to_vec());
-        }
-
-        // Calculate downsampling ratio
-        let ratio = self.sample_rate as f64 / 16000.0;
-        let output_len = (samples.len() as f64 / ratio) as usize;
-        let mut resampled = Vec::with_capacity(output_len);
-
-        // Apply simple low-pass filter before downsampling to reduce aliasing
-        let cutoff_freq = 0.4; // Normalized frequency (0.4 * Nyquist)
-        let mut filtered_samples = Vec::with_capacity(samples.len());
-        
-        // Simple moving average filter (basic low-pass)
-        let filter_size = (self.sample_rate as f64 / (cutoff_freq * self.sample_rate as f64)) as usize;
-        let filter_size = filter_size.clamp(1, 5); // Limit filter size
-        
-        for i in 0..samples.len() {
-            let start = i.saturating_sub(filter_size);
-            let end = std::cmp::min(i + filter_size + 1, samples.len());
-            let sum: f32 = samples[start..end].iter().sum();
-            filtered_samples.push(sum / (end - start) as f32);
-        }
-
-        // Linear interpolation downsampling
-        for i in 0..output_len {
-            let source_pos = i as f64 * ratio;
-            let source_index = source_pos as usize;
-            let fraction = source_pos - source_index as f64;
-            
-            if source_index + 1 < filtered_samples.len() {
-                // Linear interpolation
-                let sample1 = filtered_samples[source_index];
-                let sample2 = filtered_samples[source_index + 1];
-                let interpolated = sample1 + (sample2 - sample1) * fraction as f32;
-                resampled.push(interpolated);
-            } else if source_index < filtered_samples.len() {
-                resampled.push(filtered_samples[source_index]);
-            }
-        }
-
-        debug!("Resampled from {} samples ({}Hz) to {} samples (16kHz) with anti-aliasing",
-               samples.len(), self.sample_rate, resampled.len());
-
-        Ok(resampled)
+    pub fn is_speaking(&self) -> bool {
+        self.live.as_ref().map_or(self.in_speech, LiveVad::speaking)
     }
 
-    /// Flush any remaining audio and return final speech segments
+    fn process_frames(&mut self) -> Result<()> {
+        let count = self.buffer.len() / self.chunk_size * self.chunk_size;
+        if count > 0 {
+            let mut input = std::mem::take(&mut self.buffer);
+            for frame in input[..count].chunks_exact(self.chunk_size) {
+                self.process_chunk(frame)?;
+            }
+            input.drain(..count);
+            self.buffer = input;
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
+        if let Some(resampler) = &mut self.resampler {
+            self.buffer.extend(resampler.feed(&[], true)?);
+        }
+        self.process_frames()?;
+        if let Some(live) = &mut self.live {
+            if !self.buffer.is_empty() {
+                let mut padded = self.buffer.clone();
+                padded.resize(self.chunk_size, 0.);
+                let result = self.session.forward(padded)?;
+                let prob = *result.try_extract_array::<f32>()?.first().ok_or_else(|| anyhow!("empty Silero output"))?;
+                self.speech_segments.extend(live.push(
+                    &self.buffer, prob, self.processed_samples, self.max_speech_duration_ms.unwrap(),
+                ));
+                self.processed_samples += self.buffer.len();
+                self.buffer.clear();
+            }
+            self.speech_segments.extend(live.finish());
+            return Ok(self.speech_segments.drain(..).collect());
+        }
         debug!("VAD flush: in_speech={}, current_speech_len={}, buffer_len={}, speech_segments_queued={}",
               self.in_speech, self.current_speech.len(), self.buffer.len(), self.speech_segments.len());
 
@@ -225,6 +207,13 @@ impl ContinuousVadProcessor {
     }
 
     fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
+        if let (Some(live), Some(max_ms)) = (&mut self.live, self.max_speech_duration_ms) {
+            let result = self.session.forward(chunk.to_vec())?;
+            let prob = *result.try_extract_array::<f32>()?.first().ok_or_else(|| anyhow!("empty Silero output"))?;
+            self.speech_segments.extend(live.push(chunk, prob, self.processed_samples, max_ms));
+            self.processed_samples += chunk.len();
+            return Ok(());
+        }
         // Track accumulated speech buffer size to detect memory issues
         let current_speech_size = self.current_speech.len();
         if current_speech_size > 1_000_000 {
@@ -762,5 +751,52 @@ mod tests {
             processor.flush().expect("second flush failed").is_empty(),
             "flush() must not emit the same forced segment twice"
         );
+    }
+
+    #[test]
+    fn live_resampled_flush_tracks_real_endpoint() {
+        let mut vad = ContinuousVadProcessor::new_with_max_duration(48000, 650, Some(15000)).unwrap();
+        // Seed a confirmed utterance independently of Silero's classification
+        // of synthetic tones, then flush a fractional 48 kHz final callback.
+        for i in 0..10 {
+            vad.live.as_mut().unwrap().push(&[0.2; 480], 0.95, i * 480, 15000);
+        }
+        vad.processed_samples = 4800;
+        vad.process_audio(&[0.1; 701]).unwrap();
+        let tail = vad.flush().unwrap();
+        assert_eq!(vad.processed_samples, 4800 + 701 / 3);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].end_timestamp_ms, 5033.0 / 16.);
+        assert_eq!(tail[0].samples.len(), 5033);
+        assert!(vad.flush().unwrap().is_empty());
+    }
+
+    /// Use a continuous speech fixture, without a microphone or Whisper weights.
+    #[test]
+    #[ignore = "set TEST_AUDIO_PATH to a recording of continuous speech"]
+    fn live_silero_emits_before_end_of_stream() {
+        let path = std::env::var("TEST_AUDIO_PATH").unwrap();
+        let decoded = crate::audio::decode_audio_file(std::path::Path::new(&path)).unwrap();
+        let mono = crate::audio::audio_processing::audio_to_mono(&decoded.samples, decoded.channels);
+        let rate = decoded.sample_rate;
+        let mut vad = ContinuousVadProcessor::new_with_max_duration(rate, 650, Some(15000)).unwrap();
+        let input: Vec<_> = mono.iter().copied().cycle().take(46 * rate as usize).collect();
+        let mut segments = Vec::new();
+        let mut first = None;
+        for (i, chunk) in input.chunks(1920).enumerate() {
+            segments.extend(vad.process_audio(chunk).unwrap());
+            if !segments.is_empty() {
+                first.get_or_insert((i + 1) * 1920);
+            }
+        }
+        assert!(segments.len() >= 3, "continuous speech stalled until flush");
+        segments.extend(vad.flush().unwrap());
+        assert!(vad.flush().unwrap().is_empty());
+        assert_eq!(vad.processed_samples, 46 * 16000);
+        assert!(segments.iter().all(|s| s.samples.len() <= 15 * 16000
+            && s.end_timestamp_ms <= 46000.0 && s.end_timestamp_ms > s.start_timestamp_ms));
+        let first = first.unwrap() as f64 / rate as f64;
+        assert!(first <= 15.0);
+        println!("Live Silero: {rate} Hz, first emission at {first:.3}s, {} segments", segments.len());
     }
 }

@@ -38,7 +38,7 @@ export default function SettingsPage() {
         if (config) {
           setTranscriptModelConfig({
             provider: config.provider || 'localWhisper',
-            model: config.model || 'large-v3',
+            model: config.model || 'large-v3-turbo',
             apiKey: config.apiKey || null,
           });
         }
